@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   LayoutDashboard, GitBranch, Search, FileText, Bell, LogOut, 
   Settings, User, Check, Shield, Database, BrainCircuit
@@ -73,9 +73,21 @@ export function Sidebar({ currentView, setCurrentView, handleLogout, user }) {
   );
 }
 
-export function TopNav({ user, notifications, markNotificationsRead, searchQuery, setSearchQuery, setCurrentView }) {
+export function TopNav({ user, notifications, markNotificationsRead, syncStatus = 'offline', searchQuery, setSearchQuery, setCurrentView }) {
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
+  const dropdownRef = useRef(null);
   const unreadCount = notifications.filter(n => !n.is_read).length;
+
+  useEffect(() => {
+    if (!showNotifDropdown) return;
+    const handleOutside = (e) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target)) {
+        setShowNotifDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showNotifDropdown]);
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
@@ -86,10 +98,6 @@ export function TopNav({ user, notifications, markNotificationsRead, searchQuery
 
   const handleNotifClick = () => {
     setShowNotifDropdown(!showNotifDropdown);
-    if (!showNotifDropdown) {
-      // Mark as read after opening dropdown
-      markNotificationsRead();
-    }
   };
 
   return (
@@ -112,14 +120,24 @@ export function TopNav({ user, notifications, markNotificationsRead, searchQuery
 
       {/* Actions */}
       <div className="flex items-center gap-4">
-        {/* Connection status indicator */}
+        {/* Live WebSocket connection status indicator */}
         <div className="flex items-center gap-2 border border-zinc-800 px-3 py-1 rounded-full bg-zinc-950/30">
-          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-          <span className="text-[10px] font-semibold text-emerald-400 uppercase tracking-wider">Sync: Online</span>
+          <span className={`w-2 h-2 rounded-full ${
+            syncStatus === 'online' ? 'bg-emerald-500 animate-pulse' :
+            syncStatus === 'connecting' ? 'bg-amber-400 animate-pulse' :
+            'bg-zinc-500'
+          }`}></span>
+          <span className={`text-[10px] font-semibold uppercase tracking-wider ${
+            syncStatus === 'online' ? 'text-emerald-400' :
+            syncStatus === 'connecting' ? 'text-amber-300' :
+            'text-zinc-400'
+          }`}>
+            Sync: {syncStatus === 'online' ? 'Online' : syncStatus === 'connecting' ? 'Connecting' : 'Polling'}
+          </span>
         </div>
 
         {/* Notifications Icon with Dropdown */}
-        <div className="relative">
+        <div className="relative" ref={dropdownRef}>
           <button 
             onClick={handleNotifClick}
             className="p-2 rounded-xl border border-zinc-800/80 text-zinc-400 hover:text-white hover:bg-zinc-800/40 relative transition-all duration-200"
@@ -136,11 +154,21 @@ export function TopNav({ user, notifications, markNotificationsRead, searchQuery
             <div className="absolute right-0 mt-3 w-80 glass rounded-xl border border-zinc-800/80 shadow-2xl p-4 z-50">
               <div className="flex items-center justify-between pb-3 border-b border-zinc-800/60 mb-2">
                 <span className="text-xs font-bold text-white">Notifications</span>
-                {unreadCount > 0 && (
-                  <span className="text-[10px] text-zinc-400 bg-zinc-800 px-1.5 py-0.5 rounded">
-                    {unreadCount} new
-                  </span>
-                )}
+                <div className="flex items-center gap-2">
+                  {unreadCount > 0 && (
+                    <>
+                      <span className="text-[10px] text-zinc-400 bg-zinc-800 px-1.5 py-0.5 rounded">
+                        {unreadCount} new
+                      </span>
+                      <button
+                        onClick={markNotificationsRead}
+                        className="text-[10px] text-indigo-400 hover:text-indigo-300 font-semibold"
+                      >
+                        Mark all read
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
               <div className="max-h-60 overflow-y-auto space-y-2 py-1">
                 {notifications.length === 0 ? (

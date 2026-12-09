@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from typing import List
 import datetime
 
@@ -12,14 +12,12 @@ from ws_manager import manager as ws_manager
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
 class NotificationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     user_id: int
     message: str
     is_read: bool
     created_at: datetime.datetime
-
-    class Config:
-        from_attributes = True
 
 class NotificationReadRequest(BaseModel):
     notification_ids: List[int]
@@ -75,4 +73,17 @@ async def create_notification(db: Session, user_id: int, message: str) -> models
     # loop. Calling asyncio.create_task() from sync code raised
     # "no running event loop" whenever a worker thread used it.
     await ws_manager.send_personal_message(payload, user_id)
+    return notif
+
+
+def create_notification_sync(db: Session, user_id: int, message: str) -> models.Notification:
+    """Persist a notification from synchronous worker threads."""
+    notif = models.Notification(
+        user_id=user_id,
+        message=message,
+        is_read=False,
+    )
+    db.add(notif)
+    db.commit()
+    db.refresh(notif)
     return notif

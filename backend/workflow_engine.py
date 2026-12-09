@@ -1,10 +1,11 @@
 import json
 import asyncio
+from functools import partial
 import httpx
 import re
 import datetime
 import threading
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Set
 from sqlalchemy.orm import Session
 import os
 
@@ -15,6 +16,7 @@ from database import get_db_context
 import models
 import llm_cache
 import error_handler
+import url_safety
 
 # Global HTTP client pool for connection reuse (critical for throughput)
 _http_client: Optional[httpx.AsyncClient] = None
@@ -23,21 +25,26 @@ _client_lock = asyncio.Lock()
 async def get_http_client() -> httpx.AsyncClient:
     """Get or create a pooled HTTP client for connection reuse."""
     global _http_client
-    
-    if _http_client is None or _http_client.is_closed:
-        # Create pooled client with connection limits optimized for throughput
-        limits = httpx.Limits(
-            max_connections=100,           # Max concurrent connections
-            max_keepalive_connections=20,  # Reuse connections
-            keepalive_expiry=30.0,        # Keep connections alive for 30s
-        )
-        _http_client = httpx.AsyncClient(
-            limits=limits,
-            timeout=httpx.Timeout(30.0, connect=10.0),  # 30s total, 10s connect
-            http2=True,  # Enable HTTP/2 for multiplexing
-        )
-    
+
+    async with _client_lock:
+        if _http_client is None or _http_client.is_closed:
+            # Create pooled client with connection limits optimized for throughput
+            limits = httpx.Limits(
+                max_connections=100,           # Max concurrent connections
+                max_keepalive_connections=20,  # Reuse connections
+                keepalive_expiry=30.0,        # Keep connections alive for 30s
+            )
+            _http_client = httpx.AsyncClient(
+                limits=limits,
+                timeout=httpx.Timeout(30.0, connect=10.0),  # 30s total, 10s connect
+                http2=True,  # Enable HTTP/2 for multiplexing
+            )
+
     return _http_client
+
+_background_tasks: Set[asyncio.Task] = set()
+MAX_DELAY_SECONDS = int(os.getenv("MAX_DELAY_SECONDS", "300"))
+
 
 class WorkflowExecutionEngine:
     def __init__(self, db: Session, run_id: int):
@@ -73,18 +80,31 @@ class WorkflowExecutionEngine:
             print(f"Error flushing logs: {e}")
 
     def resolve_variables(self, text: str) -> str:
-        """Replaces placeholders like {{node_id.field}} with values from self.node_outputs."""
+        """Replaces placeholders like {{node_id.field.nested}} with values from self.node_outputs."""
         if not text:
             return ""
-            
+
         def replacer(match):
-            path = match.group(1).split(".")
-            node_id = path[0]
-            field = path[1] if len(path) > 1 else "output"
-            
-            val = self.node_outputs.get(node_id, {})
-            if isinstance(val, dict):
-                return str(val.get(field, match.group(0)))
+            parts = [p.strip() for p in match.group(1).split(".") if p.strip()]
+            if not parts:
+                return match.group(0)
+
+            node_id = parts[0]
+            if node_id not in self.node_outputs:
+                return match.group(0)
+
+            val: Any = self.node_outputs[node_id]
+            fields = parts[1:] if len(parts) > 1 else (["output"] if isinstance(val, dict) and "output" in val else [])
+            for seg in fields:
+                if isinstance(val, dict) and seg in val:
+                    val = val[seg]
+                elif isinstance(val, list) and seg.isdigit() and 0 <= int(seg) < len(val):
+                    val = val[int(seg)]
+                else:
+                    return match.group(0)
+
+            if isinstance(val, (dict, list)):
+                return json.dumps(val)
             return str(val)
 
         return re.sub(r"\{\{([^}]+)\}\}", replacer, str(text))
@@ -112,28 +132,62 @@ class WorkflowExecutionEngine:
             node_map = {n["id"]: n for n in nodes}
             
             # Build graph and adjacency list
-            adj_list: Dict[str, List[str]] = {n["id"]: [] for n in nodes}
+            adj_list: Dict[str, List[Dict[str, Any]]] = {n["id"]: [] for n in nodes}
             in_degree: Dict[str, int] = {n["id"]: 0 for n in nodes}
-            
+
             for edge in edges:
-                source = edge["source"]
-                target = edge["target"]
+                source = edge.get("source")
+                target = edge.get("target")
                 if source in adj_list and target in in_degree:
-                    adj_list[source].append(target)
+                    adj_list[source].append(edge)
                     in_degree[target] += 1
-            
-            # Find entry nodes (in-degree 0)
+
+            # Cycle detection using Kahn's algorithm before executing any node
+            topo_in = dict(in_degree)
+            topo_q = [nid for nid, deg in topo_in.items() if deg == 0]
+            topo_visited = 0
+            while topo_q:
+                curr = topo_q.pop(0)
+                topo_visited += 1
+                for edge in adj_list[curr]:
+                    nxt = edge["target"]
+                    topo_in[nxt] -= 1
+                    if topo_in[nxt] == 0:
+                        topo_q.append(nxt)
+
+            if topo_visited < len(node_map):
+                self.log("ERROR: Workflow graph contains a cycle. Aborting execution.")
+                run.status = "failed"
+                run.completed_at = datetime.datetime.utcnow()
+                self._flush_logs()
+                self.db.commit()
+                return
+
+            # Execute DAG while propagating branch activation so diamond/merge
+            # nodes still execute when at least one incoming branch is active.
+            remaining_deps = dict(in_degree)
+            activated: Dict[str, bool] = {
+                nid: (deg == 0) for nid, deg in in_degree.items()
+            }
             queue = [nid for nid, deg in in_degree.items() if deg == 0]
-            
-            visited_count = 0
-            
+            executed_count = 0
+
             while queue:
                 current_id = queue.pop(0)
                 node = node_map[current_id]
-                visited_count += 1
-                
+
+                if not activated.get(current_id, False):
+                    self.log(f"Skipping unreachable branch node '{current_id}'.")
+                    for edge in adj_list[current_id]:
+                        neighbor = edge["target"]
+                        remaining_deps[neighbor] -= 1
+                        if remaining_deps[neighbor] == 0:
+                            queue.append(neighbor)
+                    continue
+
+                executed_count += 1
                 self.log(f"Running node: '{node.get('data', {}).get('label', current_id)}' (type: {node.get('type')})")
-                
+
                 try:
                     output = await self.run_node(node)
                     self.node_outputs[current_id] = output
@@ -144,32 +198,35 @@ class WorkflowExecutionEngine:
                     run.completed_at = datetime.datetime.utcnow()
                     self._flush_logs()
                     self.db.commit()
+                    await self._notify_owner(workflow, run)
                     return
-                
-                # Check for branching/conditional outputs
-                next_nodes = adj_list[current_id]
-                if node.get("type") == "conditional":
-                    branch = output.get("branch", "true")
-                    self.log(f"Conditional path evaluated to: '{branch}' branch.")
-                    filtered_next = []
-                    for edge in edges:
-                        if edge["source"] == current_id:
-                            source_handle = edge.get("sourceHandle", "true")
-                            if source_handle == branch:
-                                filtered_next.append(edge["target"])
-                    next_nodes = filtered_next
 
-                for neighbor in next_nodes:
-                    in_degree[neighbor] -= 1
-                    if in_degree[neighbor] == 0:
+                active_branch: Optional[str] = None
+                if node.get("type") == "conditional":
+                    active_branch = output.get("branch", "true")
+                    self.log(f"Conditional path evaluated to: '{active_branch}' branch.")
+
+                for edge in adj_list[current_id]:
+                    neighbor = edge["target"]
+                    edge_activates = True
+                    if active_branch is not None:
+                        source_handle = edge.get("sourceHandle") or "true"
+                        edge_activates = source_handle == active_branch
+
+                    if edge_activates:
+                        activated[neighbor] = True
+
+                    remaining_deps[neighbor] -= 1
+                    if remaining_deps[neighbor] == 0:
                         queue.append(neighbor)
-            
-            self.log(f"Workflow execution completed. Executed {visited_count} nodes.")
+
+            self.log(f"Workflow execution completed. Executed {executed_count} nodes.")
             run.status = "completed"
             run.completed_at = datetime.datetime.utcnow()
             run.results = json.dumps(self.node_outputs)
             self._flush_logs()
             self.db.commit()
+            await self._notify_owner(workflow, run)
 
         except Exception as e:
             self.log(f"Critical execution failure: {str(e)}")
@@ -177,6 +234,20 @@ class WorkflowExecutionEngine:
             run.completed_at = datetime.datetime.utcnow()
             self._flush_logs()
             self.db.commit()
+            await self._notify_owner(run.workflow, run)
+
+    async def _notify_owner(self, workflow: Optional[models.Workflow], run: models.WorkflowRun):
+        if not workflow or not workflow.created_by:
+            return
+        try:
+            from routes.notifications import create_notification
+            await create_notification(
+                self.db,
+                workflow.created_by,
+                f"Workflow '{workflow.name}' (Run #{run.id}) {run.status}.",
+            )
+        except Exception as exc:
+            print(f"Notification error: {exc}")
 
     async def run_node(self, node: Dict[str, Any]) -> Dict[str, Any]:
         node_type = node.get("type")
@@ -199,23 +270,34 @@ class WorkflowExecutionEngine:
             body = self.resolve_variables(body_raw)
             
             self.log(f"HTTP {method} {url}")
-            
+
+            # Validate target URL against SSRF rules before connecting
+            url_safety.validate_outbound_url(url)
+
             # Use pooled client instead of creating new one
             client = await get_http_client()
+            supported_methods = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}
+            if method not in supported_methods:
+                raise ValueError(f"Unsupported HTTP method: {method}")
+
+            is_json_ct = any(
+                k.lower() == "content-type" and "application/json" in str(v).lower()
+                for k, v in headers.items()
+            )
             try:
-                if method == "GET":
-                    response = await client.get(url, headers=headers)
-                elif method == "POST":
-                    if headers.get("Content-Type") == "application/json":
+                if method in {"GET", "HEAD"}:
+                    response = await url_safety.safe_request(client, method, url, headers=headers)
+                elif method in {"POST", "PUT", "PATCH", "DELETE"}:
+                    if not body and method == "DELETE":
+                        response = await url_safety.safe_request(client, method, url, headers=headers)
+                    elif is_json_ct:
                         try:
                             json_body = json.loads(body)
-                            response = await client.post(url, headers=headers, json=json_body)
+                            response = await url_safety.safe_request(client, method, url, headers=headers, json=json_body)
                         except Exception:
-                            response = await client.post(url, headers=headers, content=body)
+                            response = await url_safety.safe_request(client, method, url, headers=headers, content=body)
                     else:
-                        response = await client.post(url, headers=headers, content=body)
-                else:
-                    raise ValueError(f"Unsupported HTTP method: {method}")
+                        response = await url_safety.safe_request(client, method, url, headers=headers, content=body)
                 
                 try:
                     resp_json = response.json()
@@ -287,10 +369,11 @@ class WorkflowExecutionEngine:
                         return {"text": cached}
                     
                     self.log(f"[LLM] Trying model: {model_name}")
-                    loop = asyncio.get_event_loop()
+                    loop = asyncio.get_running_loop()
                     text = await loop.run_in_executor(
                         None,
-                        lambda: gemini_client.generate_content(
+                        partial(
+                            gemini_client.generate_content,
                             resolved_prompt,
                             model=model_name,
                             api_key=gemini_key,
@@ -307,19 +390,19 @@ class WorkflowExecutionEngine:
                     category, description = error_handler.categorize_gemini_error(e)
                     self.log(f"[{category.value.upper()}] {model_name}: {description}")
                     
-                    # If permanent error and not model unavailable, don't try other models
-                    if category == error_handler.ErrorCategory.PERMANENT and category != error_handler.ErrorCategory.MODEL_UNAVAILABLE:
+                    # Stop immediately only on auth or non-model permanent errors;
+                    # fall back to the next model for unavailable/rate-limit/timeout/transient.
+                    if category in (
+                        error_handler.ErrorCategory.AUTH_ERROR,
+                        error_handler.ErrorCategory.PERMANENT,
+                    ):
                         break
-                    # If model unavailable, try next one
-                    if category == error_handler.ErrorCategory.MODEL_UNAVAILABLE:
-                        continue
-                    # For other errors, stop trying
-                    break
+                    continue
             
-            # All models failed - return structured error
+            # All models failed - log structured error and fail the node
             if last_error:
                 error_obj = error_handler.WorkflowError(
-                    message=f"All LLM models failed",
+                    message="All LLM models failed",
                     category=error_handler.categorize_gemini_error(last_error)[0],
                     original_error=last_error,
                     context={
@@ -328,15 +411,13 @@ class WorkflowExecutionEngine:
                     }
                 )
                 self.log(f"[ERROR] LLM Failed: {json.dumps(error_obj.to_dict(), indent=2)}")
-                return {
-                    "text": "[LLM Error]",
-                    "error": error_obj.to_dict(),
-                    "is_retryable": error_obj.is_retryable(),
-                }
+                raise RuntimeError(f"LLM node failed: {error_obj.original_error}")
             
                 
         elif node_type == "delay":
             seconds = int(node_data.get("seconds", 1))
+            if seconds < 0 or seconds > MAX_DELAY_SECONDS:
+                raise ValueError(f"Delay duration must be between 0 and {MAX_DELAY_SECONDS} seconds.")
             self.log(f"Sleeping for {seconds} seconds...")
             await asyncio.sleep(seconds)
             return {"status": f"slept {seconds}s"}
@@ -348,11 +429,12 @@ class WorkflowExecutionEngine:
             if not webhook_url:
                 self.log("Slack Webhook URL is empty. Skipping.")
                 return {"status": "skipped", "reason": "empty webhook url"}
-                
+
+            url_safety.validate_outbound_url(webhook_url)
             self.log(f"Posting to Slack: {message_text[:100]}...")
             client = await get_http_client()
             try:
-                resp = await client.post(webhook_url, json={"text": message_text})
+                resp = await url_safety.safe_request(client, "POST", webhook_url, json={"text": message_text})
                 return {
                     "status_code": resp.status_code,
                     "text": resp.text[:500]
@@ -367,11 +449,32 @@ class WorkflowExecutionEngine:
             
             self.log(f"Evaluating conditional: '{ref_val}' {operator} '{comp_val}'")
             
+            ref_s = str(ref_val).strip()
+            comp_s = str(comp_val).strip()
             is_true = False
             if operator == "equals":
-                is_true = str(ref_val).strip() == str(comp_val).strip()
+                is_true = ref_s == comp_s
+            elif operator == "not_equals":
+                is_true = ref_s != comp_s
             elif operator == "contains":
-                is_true = str(comp_val).strip() in str(ref_val).strip()
+                is_true = comp_s in ref_s
+            elif operator == "not_contains":
+                is_true = comp_s not in ref_s
+            elif operator == "greater_than":
+                try:
+                    is_true = float(ref_s) > float(comp_s)
+                except ValueError:
+                    is_true = False
+            elif operator == "less_than":
+                try:
+                    is_true = float(ref_s) < float(comp_s)
+                except ValueError:
+                    is_true = False
+            elif operator == "regex":
+                try:
+                    is_true = bool(re.search(comp_s, ref_s))
+                except re.error as exc:
+                    raise ValueError(f"Invalid conditional regex '{comp_s}': {exc}") from exc
                 
             return {"branch": "true" if is_true else "false"}
             
@@ -387,7 +490,9 @@ def start_workflow_run(run_id: int):
 
     try:
         loop = asyncio.get_running_loop()
-        loop.create_task(_background_execution())
+        task = loop.create_task(_background_execution())
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
     except RuntimeError:
         background_loop = asyncio.new_event_loop()
 

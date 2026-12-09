@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { 
   FileText, UploadCloud, Database, RefreshCw, FileCode, CheckCircle, 
-  HelpCircle, Search, AlertCircle, FileSpreadsheet, Eye
+  HelpCircle, Search, AlertCircle, FileSpreadsheet, Eye, Trash2
 } from 'lucide-react';
 import { API_URL } from '../config.js';
 
@@ -13,6 +13,20 @@ export function FilesView({ apiFetch, user }) {
   const [ragResults, setRagResults] = useState([]);
   const [ragLoading, setRagLoading] = useState(false);
   const [selectedFileForRAG, setSelectedFileForRAG] = useState(null);
+  const canDelete = ['Super Admin', 'Org Admin'].includes(user?.role);
+
+  const handleDeleteFile = async (doc) => {
+    if (!confirm(`Delete "${doc.file_name}" and its vector index?`)) return;
+    try {
+      await apiFetch(`/files/${doc.id}`, { method: 'DELETE' });
+      if (selectedFileForRAG?.id === doc.id) {
+        setSelectedFileForRAG(null);
+      }
+      loadFiles();
+    } catch (err) {
+      alert(err.message);
+    }
+  };
 
   const loadFiles = async () => {
     try {
@@ -47,16 +61,10 @@ export function FilesView({ apiFetch, user }) {
     formData.append('file', selectedFiles[0]);
 
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/files/upload`, {
+      await apiFetch('/files/upload', {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`
-        },
         body: formData
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Upload failed');
       loadFiles();
     } catch (err) {
       alert(err.message);
@@ -186,22 +194,33 @@ export function FilesView({ apiFetch, user }) {
                             {new Date(file.created_at).toLocaleDateString()}
                           </td>
                           <td className="py-3.5 pl-4 text-right">
-                            {file.embedding_status === 'completed' && (
-                              <button 
-                                onClick={() => {
-                                  setSelectedFileForRAG(
-                                    selectedFileForRAG?.id === file.id ? null : file
-                                  );
-                                }}
-                                className={`px-2.5 py-1 rounded text-[10px] font-bold transition-colors ${
-                                  selectedFileForRAG?.id === file.id 
-                                    ? 'bg-indigo-600 text-white' 
-                                    : 'bg-zinc-900 text-zinc-400 hover:text-white border border-zinc-800'
-                                }`}
-                              >
-                                {selectedFileForRAG?.id === file.id ? 'Selected' : 'Filter Search'}
-                              </button>
-                            )}
+                            <div className="inline-flex items-center gap-2 justify-end">
+                              {file.embedding_status === 'completed' && (
+                                <button 
+                                  onClick={() => {
+                                    setSelectedFileForRAG(
+                                      selectedFileForRAG?.id === file.id ? null : file
+                                    );
+                                  }}
+                                  className={`px-2.5 py-1 rounded text-[10px] font-bold transition-colors ${
+                                    selectedFileForRAG?.id === file.id 
+                                      ? 'bg-indigo-600 text-white' 
+                                      : 'bg-zinc-900 text-zinc-400 hover:text-white border border-zinc-800'
+                                  }`}
+                                >
+                                  {selectedFileForRAG?.id === file.id ? 'Selected' : 'Filter Search'}
+                                </button>
+                              )}
+                              {canDelete && (
+                                <button
+                                  onClick={() => handleDeleteFile(file)}
+                                  className="p-1 text-zinc-500 hover:text-red-400 transition-colors"
+                                  title="Delete Document"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -227,7 +246,7 @@ export function FilesView({ apiFetch, user }) {
             {selectedFileForRAG && (
               <div className="flex items-center justify-between p-2 bg-indigo-500/5 border border-indigo-500/10 rounded-lg text-[10px] text-indigo-400 font-semibold">
                 <span className="truncate">Filtering: {selectedFileForRAG.file_name}</span>
-                <button onClick={() => setSelectedFileForRAG(null)} className="text-zinc-500 hover:text-white">
+                <button type="button" onClick={() => setSelectedFileForRAG(null)} className="text-zinc-500 hover:text-white">
                   Clear
                 </button>
               </div>

@@ -1,107 +1,74 @@
 """
 Task Queue Monitoring Routes
-Provides endpoints for querying task status, progress, and dead-letter queue.
+Provides authenticated, org-scoped endpoints for querying task status, progress, and dead-letter queue.
 """
 
-from fastapi import APIRouter, HTTPException, Query
+import json
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy.orm import Session
 from typing import Optional
+
+from database import get_db
+import models
+import auth
+import iam
 import task_queue
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 
-@router.get("/{task_id}")
-async def get_task(task_id: int):
-    """
-    Get detailed status and progress of a task.
-    
-    Returns:
-        {
-            "id": 123,
-            "task_type": "workflow_run",
-            "status": "running",  # pending, running, completed, failed, dead_letter
-            "progress_percent": 75,
-            "progress_message": "Processing nodes...",
-            "retry_count": 0,
-            "max_retries": 3,
-            "created_at": "2026-06-15T10:30:00",
-            "started_at": "2026-06-15T10:30:01",
-            "completed_at": null,
-            "error_message": null,
-            "result": null
-        }
-    """
-    status = await task_queue.get_task_status(task_id)
-    if status is None:
-        raise HTTPException(status_code=404, detail="Task not found")
-    return status
-
-
 @router.get("/")
-async def list_tasks(
+def list_tasks(
     status: Optional[str] = Query(None, description="Filter by status"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.QUEUE_TASK, iam.Action.READ)),
 ):
     """
-    List tasks with optional filtering.
-    
-    Query Parameters:
-        status: Filter by status (pending, running, completed, failed, dead_letter)
-        limit: Maximum number of results (1-500)
-        offset: Pagination offset
-    
-    Returns:
-        Array of task summaries
+    List tasks with optional filtering, scoped to the caller's organization (unless Super Admin).
     """
-    from database import SessionLocal
-    import models
-    
-    db = SessionLocal()
-    try:
-        query = db.query(models.QueueTask)
-        
-        if status:
-            query = query.filter(models.QueueTask.status == status)
-        
-        total = query.count()
-        
-        tasks = query.order_by(models.QueueTask.created_at.desc()).offset(offset).limit(limit).all()
-        
-        return {
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "tasks": [
-                {
-                    "id": t.id,
-                    "task_type": t.task_type,
-                    "status": t.status,
-                    "progress_percent": t.progress_percent,
-                    "created_at": t.created_at.isoformat() if t.created_at else None,
-                    "started_at": t.started_at.isoformat() if t.started_at else None,
-                    "retry_count": t.retry_count,
-                }
-                for t in tasks
-            ],
-        }
-    finally:
-        db.close()
+    query = db.query(models.QueueTask)
+    if current_user.role != auth.ROLE_SUPER_ADMIN:
+        query = query.filter(models.QueueTask.organization_id == current_user.organization_id)
+
+    if status:
+        query = query.filter(models.QueueTask.status == status)
+
+    total = query.count()
+    tasks = query.order_by(models.QueueTask.created_at.desc()).offset(offset).limit(limit).all()
+
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "tasks": [
+            {
+                "id": t.id,
+                "task_type": t.task_type,
+                "status": t.status,
+                "organization_id": t.organization_id,
+                "progress_percent": t.progress_percent,
+                "created_at": t.created_at.isoformat() if t.created_at else None,
+                "started_at": t.started_at.isoformat() if t.started_at else None,
+                "retry_count": t.retry_count,
+            }
+            for t in tasks
+        ],
+    }
 
 
 @router.get("/dead-letter/queue")
 async def list_dead_letter_tasks(
     limit: int = Query(50, ge=1, le=500),
+    current_user: models.User = Depends(auth.require_admin),
 ):
     """
     Get tasks that have exhausted retries and moved to dead-letter queue.
-    
-    Use this to monitor failed tasks that need investigation or replay.
-    
-    Returns:
-        Array of dead-letter tasks with error information
+    Org Admins see only their organization's tasks; Super Admins see all.
     """
-    dead_letter = await task_queue.get_dead_letter_tasks(limit)
+    org_filter = None if current_user.role == auth.ROLE_SUPER_ADMIN else current_user.organization_id
+    dead_letter = await task_queue.get_dead_letter_tasks(limit, organization_id=org_filter)
     return {
         "count": len(dead_letter),
         "limit": limit,
@@ -109,88 +76,111 @@ async def list_dead_letter_tasks(
     }
 
 
-@router.post("/{task_id}/retry")
-async def retry_dead_letter_task(task_id: int):
-    """
-    Manually retry a dead-letter task by resetting it to pending status.
-    
-    This allows recovery from transient failures.
-    """
-    from database import SessionLocal
-    import models
-    
-    db = SessionLocal()
-    try:
-        task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
-        
-        if not task:
-            raise HTTPException(status_code=404, detail="Task not found")
-        
-        if task.status != "dead_letter":
-            raise HTTPException(
-                status_code=400,
-                detail=f"Only dead-letter tasks can be retried. Current status: {task.status}",
-            )
-        
-        # Reset for retry
-        task.status = "pending"
-        task.retry_count = 0
-        task.error_message = None
-        task.error_traceback = None
-        task.started_at = None
-        task.completed_at = None
-        db.commit()
-        
-        return {
-            "task_id": task_id,
-            "status": "pending",
-            "message": "Task reset to pending queue for retry",
-        }
-    finally:
-        db.close()
-
-
 @router.get("/stats/queue")
-async def get_queue_stats():
+def get_queue_stats(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.QUEUE_TASK, iam.Action.READ)),
+):
     """
-    Get queue statistics and health metrics.
-    
-    Returns:
-        {
-            "pending": 5,
-            "running": 2,
-            "completed": 150,
-            "failed": 3,
-            "dead_letter": 1,
-            "avg_completion_time_sec": 45.2
-        }
+    Get queue statistics and health metrics scoped to the caller's organization (unless Super Admin).
     """
-    from database import SessionLocal
-    import models
-    from sqlalchemy import func
-    
-    db = SessionLocal()
-    try:
-        # Count by status
-        stats = {
-            "pending": db.query(models.QueueTask).filter(models.QueueTask.status == "pending").count(),
-            "running": db.query(models.QueueTask).filter(models.QueueTask.status == "running").count(),
-            "completed": db.query(models.QueueTask).filter(models.QueueTask.status == "completed").count(),
-            "failed": db.query(models.QueueTask).filter(models.QueueTask.status == "failed").count(),
-            "dead_letter": db.query(models.QueueTask).filter(models.QueueTask.status == "dead_letter").count(),
-        }
-        
-        # Calculate average completion time for completed tasks
-        avg_completion = db.query(
-            func.avg(func.strftime('%s', models.QueueTask.completed_at) - func.strftime('%s', models.QueueTask.started_at))
-        ).filter(
+    base_query = db.query(models.QueueTask)
+    if current_user.role != auth.ROLE_SUPER_ADMIN:
+        base_query = base_query.filter(models.QueueTask.organization_id == current_user.organization_id)
+
+    stats = {
+        "pending": base_query.filter(models.QueueTask.status == "pending").count(),
+        "running": base_query.filter(models.QueueTask.status == "running").count(),
+        "completed": base_query.filter(models.QueueTask.status == "completed").count(),
+        "failed": base_query.filter(models.QueueTask.status == "failed").count(),
+        "dead_letter": base_query.filter(models.QueueTask.status == "dead_letter").count(),
+    }
+
+    # Cross-database (SQLite + Postgres) completion-duration calculation
+    completed_rows = (
+        base_query.with_entities(models.QueueTask.started_at, models.QueueTask.completed_at)
+        .filter(
             models.QueueTask.status == "completed",
             models.QueueTask.started_at.isnot(None),
             models.QueueTask.completed_at.isnot(None),
-        ).scalar()
-        
-        stats["avg_completion_time_sec"] = float(avg_completion) if avg_completion else 0.0
-        
-        return stats
-    finally:
-        db.close()
+        )
+        .order_by(models.QueueTask.completed_at.desc())
+        .limit(500)
+        .all()
+    )
+    if completed_rows:
+        durations = [(c - s).total_seconds() for s, c in completed_rows if c >= s]
+        stats["avg_completion_time_sec"] = sum(durations) / len(durations) if durations else 0.0
+    else:
+        stats["avg_completion_time_sec"] = 0.0
+
+    return stats
+
+
+@router.get("/{task_id}")
+def get_task(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.QUEUE_TASK, iam.Action.READ)),
+):
+    """Get detailed status and progress of a task."""
+    task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    iam.ensure_org_access(current_user, task.organization_id)
+
+    return {
+        "id": task.id,
+        "task_type": task.task_type,
+        "status": task.status,
+        "organization_id": task.organization_id,
+        "progress_percent": task.progress_percent,
+        "progress_message": task.progress_message,
+        "retry_count": task.retry_count,
+        "max_retries": task.max_retries,
+        "created_at": task.created_at.isoformat() if task.created_at else None,
+        "started_at": task.started_at.isoformat() if task.started_at else None,
+        "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+        "error_message": task.error_message,
+        "result": json.loads(task.result) if task.result else None,
+    }
+
+
+@router.post("/{task_id}/retry")
+def retry_dead_letter_task(
+    request: Request,
+    task_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_admin),
+):
+    """
+    Manually retry a dead-letter task by resetting it to pending status.
+    Only admins within the task's organization (or Super Admin) may retry.
+    """
+    task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
+
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    iam.ensure_org_access(current_user, task.organization_id)
+
+    if task.status != "dead_letter":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Only dead-letter tasks can be retried. Current status: {task.status}",
+        )
+
+    # Reset for retry
+    task.status = "pending"
+    task.retry_count = 0
+    task.error_message = None
+    task.error_traceback = None
+    task.started_at = None
+    task.completed_at = None
+    db.commit()
+    iam.log_audit_sync(db, current_user, "queue_task:retry", "queue_task", task_id, request=request)
+
+    return {
+        "task_id": task_id,
+        "status": "pending",
+        "message": "Task reset to pending queue for retry",
+    }

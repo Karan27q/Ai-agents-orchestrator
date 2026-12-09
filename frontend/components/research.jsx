@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { API_URL } from '../config.js';
 
-export function ResearchView({ apiFetch, user }) {
+export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user }) {
   const [topic, setTopic] = useState('');
   const [isResearching, setIsResearching] = useState(false);
   const [agentLogs, setAgentLogs] = useState([]);
@@ -49,8 +49,8 @@ export function ResearchView({ apiFetch, user }) {
       // Use standard EventSource or fetch with response reader for POST requests with body.
       // Since EventSource only supports GET naturally, we can write a fetch loop with response reader!
       // This is extremely standard for streaming POST requests.
-      const token = localStorage.getItem('token');
-      const response = await fetch(`${API_URL}/agents/research`, {
+      let token = localStorage.getItem('token');
+      let response = await fetch(`${API_URL}/agents/research`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -58,6 +58,23 @@ export function ResearchView({ apiFetch, user }) {
         },
         body: JSON.stringify({ topic })
       });
+
+      if (response.status === 401 && refreshAccessToken) {
+        const refreshed = await refreshAccessToken();
+        if (refreshed) {
+          response = await fetch(`${API_URL}/agents/research`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${refreshed}`
+            },
+            body: JSON.stringify({ topic })
+          });
+        } else if (handleLogout) {
+          handleLogout();
+          throw new Error('Unauthorized');
+        }
+      }
 
       if (!response.ok) {
         const contentType = response.headers.get('content-type') || '';
@@ -167,18 +184,22 @@ export function ResearchView({ apiFetch, user }) {
 
     // Escape first, then add our own trusted markup on top.
     let html = escapeHtml(md)
+      .replace(/```([\s\S]*?)```/g, '<pre class="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3 my-2 overflow-x-auto font-mono text-[11px] text-indigo-200">$1</pre>')
       .replace(/^### (.*$)/gim, '<h4 class="text-sm font-bold text-white mt-4 mb-2">$1</h4>')
       .replace(/^## (.*$)/gim, '<h3 class="text-base font-extrabold text-white border-b border-zinc-800 pb-2 mt-6 mb-3">$1</h3>')
       .replace(/^# (.*$)/gim, '<h2 class="text-lg font-black text-indigo-400 mt-8 mb-4">$1</h2>');
 
-    // Replace bold
-    html = html.replace(/\*\*(.*)\*\*/gim, '<strong>$1</strong>');
+    // Bold, inline code, and safe http(s) links
+    html = html
+      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/`([^`]+)`/g, '<code class="px-1 py-0.5 rounded bg-zinc-900 text-indigo-300 font-mono">$1</code>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="text-indigo-400 underline hover:text-indigo-300">$1</a>');
 
-    // Replace linebreaks / paragraphs
-    html = html.replace(/\n\n/g, '<div class="h-3"></div>');
-
-    // Replace bullet points
-    html = html.replace(/^\- (.*$)/gim, '<li class="ml-4 list-disc text-zinc-300 mt-1">$1</li>');
+    // Linebreaks / paragraphs and lists
+    html = html
+      .replace(/\n\n/g, '<div class="h-3"></div>')
+      .replace(/^\- (.*$)/gim, '<li class="ml-4 list-disc text-zinc-300 mt-1">$1</li>')
+      .replace(/^\d+\. (.*$)/gim, '<li class="ml-4 list-decimal text-zinc-300 mt-1">$1</li>');
 
     return <div dangerouslySetInnerHTML={{ __html: html }} className="text-xs leading-relaxed text-zinc-300 space-y-2 select-text" />;
   };

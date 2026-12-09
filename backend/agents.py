@@ -41,21 +41,17 @@ class ResearchAgentOrchestrator:
             return result
 
         async with _llm_semaphore:
-            try:
-                loop = asyncio.get_event_loop()
-                result = await loop.run_in_executor(
-                    None,
-                    lambda: gemini_client.generate_content(
-                        prompt,
-                        model=self.model_name,
-                        system_instruction=system_instruction,
-                    ),
-                )
-                llm_cache.set(self.model_name, system_instruction, prompt, result)
-                return result
-            except Exception as e:
-                print(f"Error calling Gemini: {e}")
-                return f"Error executing model: {str(e)}"
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(
+                None,
+                lambda: gemini_client.generate_content(
+                    prompt,
+                    model=self.model_name,
+                    system_instruction=system_instruction,
+                ),
+            )
+            llm_cache.set(self.model_name, system_instruction, prompt, result)
+            return result
 
     async def _stream_llm(
         self, prompt: str, system_instruction: str = ""
@@ -74,41 +70,46 @@ class ResearchAgentOrchestrator:
                 await asyncio.sleep(0.02)
             return
 
-        queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        queue: asyncio.Queue[tuple] = asyncio.Queue()
         loop = asyncio.get_running_loop()
-
-        async def release_sem():
-            _llm_semaphore.release()
-
-        await _llm_semaphore.acquire()
+        stop_event = threading.Event()
 
         def producer():
             parts: List[str] = []
+            errored = False
             try:
                 for chunk in gemini_client.generate_content_stream(
                     prompt,
                     model=self.model_name,
                     system_instruction=system_instruction,
                 ):
+                    if stop_event.is_set():
+                        break
                     if chunk:
                         parts.append(chunk)
-                        asyncio.run_coroutine_threadsafe(queue.put(chunk), loop)
+                        loop.call_soon_threadsafe(queue.put_nowait, ("chunk", chunk))
             except Exception as e:
-                asyncio.run_coroutine_threadsafe(queue.put(f"Error: {e}"), loop)
+                errored = True
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", e))
             finally:
-                full = "".join(parts)
-                if full:
-                    llm_cache.set(self.model_name, system_instruction, prompt, full)
-                asyncio.run_coroutine_threadsafe(queue.put(None), loop)
-                asyncio.run_coroutine_threadsafe(release_sem(), loop)
+                if not errored and not stop_event.is_set():
+                    full = "".join(parts)
+                    if full:
+                        llm_cache.set(self.model_name, system_instruction, prompt, full)
+                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
 
-        threading.Thread(target=producer, daemon=True).start()
-
-        while True:
-            piece = await queue.get()
-            if piece is None:
-                break
-            yield piece
+        async with _llm_semaphore:
+            threading.Thread(target=producer, daemon=True).start()
+            try:
+                while True:
+                    kind, payload = await queue.get()
+                    if kind == "done":
+                        break
+                    if kind == "error":
+                        raise payload
+                    yield payload
+            finally:
+                stop_event.set()
 
     async def run_research_flow(
         self,
@@ -173,13 +174,19 @@ class ResearchAgentOrchestrator:
         tasks = [asyncio.create_task(research_section(i, s)) for i, s in enumerate(outline)]
         research_results: List[Optional[tuple]] = [None] * len(outline)
 
-        for finished in asyncio.as_completed(tasks):
-            idx, section, notes = await finished
-            research_results[idx] = (section, notes)
-            async for item in send_status(
-                "Research Agent", f"Completed Section {idx + 1}: '{section}'"
-            ):
-                yield item
+        try:
+            for finished in asyncio.as_completed(tasks):
+                idx, section, notes = await finished
+                research_results[idx] = (section, notes)
+                async for item in send_status(
+                    "Research Agent", f"Completed Section {idx + 1}: '{section}'"
+                ):
+                    yield item
+        except Exception:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            raise
 
         research_notes = [
             f"### Research notes for {section}:\n{notes}"

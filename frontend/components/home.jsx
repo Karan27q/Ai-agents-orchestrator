@@ -4,7 +4,7 @@ import {
   Clock, ArrowUpRight, Play, Server, Layers
 } from 'lucide-react';
 
-export function HomeView({ apiFetch, user, setCurrentView }) {
+export function HomeView({ apiFetch, user, setCurrentView, onViewRun }) {
   const [stats, setStats] = useState({
     workflows: 0,
     runs: 0,
@@ -12,34 +12,35 @@ export function HomeView({ apiFetch, user, setCurrentView }) {
     tasks: 0,
   });
   const [recentRuns, setRecentRuns] = useState([]);
+  const [obsMetrics, setObsMetrics] = useState({
+    request_count: 0,
+    error_count: 0,
+    avg_response_time_ms: 0,
+  });
   const [loading, setLoading] = useState(true);
 
   const loadDashboardData = async () => {
     try {
-      // Load workflows to get count
-      const workflows = await apiFetch('/workflows');
-      // Load files to get count
-      const files = await apiFetch('/files');
-      // Load agent tasks to get count
-      const tasks = await apiFetch('/agents/tasks');
-
-      // Fetch runs across all workflows
-      let totalRuns = [];
-      for (const w of workflows) {
-        const wRuns = await apiFetch(`/workflows/${w.id}/runs`);
-        totalRuns = [...totalRuns, ...wRuns];
-      }
-      
-      // Sort runs by time
-      totalRuns.sort((a, b) => new Date(b.started_at) - new Date(a.started_at));
+      const [workflows, recentRunsRes, files, tasks, metrics] = await Promise.all([
+        apiFetch('/workflows'),
+        apiFetch('/workflows/runs/recent?limit=5'),
+        apiFetch('/files'),
+        apiFetch('/agents/tasks'),
+        apiFetch('/observability/metrics').catch(() => ({
+          request_count: 0,
+          error_count: 0,
+          avg_response_time_ms: 0,
+        })),
+      ]);
 
       setStats({
         workflows: workflows.length,
-        runs: totalRuns.length,
+        runs: recentRunsRes.total ?? (recentRunsRes.runs ? recentRunsRes.runs.length : 0),
         files: files.length,
         tasks: tasks.length,
       });
-      setRecentRuns(totalRuns.slice(0, 5));
+      setRecentRuns(recentRunsRes.runs || []);
+      setObsMetrics(metrics);
     } catch (err) {
       console.error(err);
     } finally {
@@ -52,9 +53,27 @@ export function HomeView({ apiFetch, user, setCurrentView }) {
   }, []);
 
   const systemMetrics = [
-    { name: 'Server Core Footprint', value: '0.1% CPU (Idle)', desc: 'Consolidated Async Core', icon: Cpu, color: 'text-emerald-400' },
-    { name: 'System Memory Usage', value: '42 MB RAM', desc: 'SQLite & Python Monolith', icon: HardDrive, color: 'text-sky-400' },
-    { name: 'Vector DB Pipeline', value: 'Cosine Local', desc: 'Numpy Embeddings', icon: Layers, color: 'text-indigo-400' },
+    {
+      name: 'API Requests Served',
+      value: `${obsMetrics.request_count ?? 0}`,
+      desc: 'Live in-process counter',
+      icon: Server,
+      color: 'text-emerald-400',
+    },
+    {
+      name: 'Average Latency',
+      value: `${Number(obsMetrics.avg_response_time_ms || 0).toFixed(1)} ms`,
+      desc: 'Rolling request processing time',
+      icon: Cpu,
+      color: 'text-sky-400',
+    },
+    {
+      name: 'Unhandled Errors',
+      value: `${obsMetrics.error_count ?? 0}`,
+      desc: 'Backend middleware exceptions',
+      icon: Layers,
+      color: 'text-indigo-400',
+    },
   ];
 
   if (loading) {
@@ -171,7 +190,7 @@ export function HomeView({ apiFetch, user, setCurrentView }) {
                       </td>
                       <td className="py-3.5 pl-4 text-right">
                         <button 
-                          onClick={() => setCurrentView('workflows')}
+                          onClick={() => onViewRun ? onViewRun(run.id) : setCurrentView('workflows')}
                           className="text-indigo-400 hover:text-indigo-300 font-bold"
                         >
                           View Logs

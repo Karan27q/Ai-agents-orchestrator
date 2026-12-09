@@ -1,7 +1,6 @@
 import os
 from sqlalchemy import create_engine, event, pool, text
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import declarative_base, sessionmaker
 from contextlib import contextmanager
 
 DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("SUPABASE_DB_URL")
@@ -18,13 +17,21 @@ connect_args = {}
 pooling_config = {}
 
 if DATABASE_URL.startswith("sqlite"):
-    # SQLite: Use StaticPool with check_same_thread=False for better concurrency
     connect_args = {"check_same_thread": False, "timeout": 30}
-    pooling_config = {
-        "poolclass": pool.StaticPool,
-        "pool_pre_ping": True,  # Verify connections before reuse
-        "echo_pool": False,
-    }
+    if ":memory:" in DATABASE_URL:
+        # In-memory SQLite requires StaticPool so all sessions see the same DB.
+        pooling_config = {
+            "poolclass": pool.StaticPool,
+            "pool_pre_ping": True,
+            "echo_pool": False,
+        }
+    else:
+        # File-backed WAL SQLite must NOT share a single StaticPool connection across
+        # concurrent threads/tasks, otherwise one session's close/rollback aborts another's.
+        pooling_config = {
+            "poolclass": pool.NullPool,
+            "echo_pool": False,
+        }
 else:
     # PostgreSQL/MySQL: Use QueuePool with optimized settings
     pooling_config = {
@@ -54,8 +61,8 @@ if DATABASE_URL.startswith("sqlite"):
         cursor.execute("PRAGMA synchronous=NORMAL")
         # Enforce foreign key constraints
         cursor.execute("PRAGMA foreign_keys=ON")
-        # Increase cache to 64MB for faster queries
-        cursor.execute("PRAGMA cache_size=262144")
+        # Increase cache to 64MB (negative value = KiB)
+        cursor.execute("PRAGMA cache_size=-65536")
         # Increase temp store for complex queries
         cursor.execute("PRAGMA temp_store=MEMORY")
         # Enable memory-mapped I/O
@@ -87,8 +94,65 @@ if DATABASE_URL.startswith("sqlite"):
             if conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='agent_tasks' LIMIT 1")).fetchone():
                 if not _sqlite_column_exists(conn, "agent_tasks", "updated_at"):
                     conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN updated_at DATETIME"))
+                if not _sqlite_column_exists(conn, "agent_tasks", "organization_id"):
+                    conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE"))
+                if not _sqlite_column_exists(conn, "agent_tasks", "created_by"):
+                    conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN created_by INTEGER REFERENCES users(id) ON DELETE SET NULL"))
+            if conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='documents' LIMIT 1")).fetchone():
+                if not _sqlite_column_exists(conn, "documents", "organization_id"):
+                    conn.execute(text("ALTER TABLE documents ADD COLUMN organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE"))
+                    conn.execute(text(
+                        "UPDATE documents SET organization_id = ("
+                        "SELECT users.organization_id FROM users WHERE users.id = documents.owner_id"
+                        ") WHERE organization_id IS NULL"
+                    ))
+            if conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='queue_tasks' LIMIT 1")).fetchone():
+                if not _sqlite_column_exists(conn, "queue_tasks", "organization_id"):
+                    conn.execute(text("ALTER TABLE queue_tasks ADD COLUMN organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE"))
+                    conn.execute(text(
+                        "UPDATE queue_tasks SET organization_id = ("
+                        "SELECT documents.organization_id FROM documents WHERE documents.id = queue_tasks.document_id"
+                        ") WHERE organization_id IS NULL AND document_id IS NOT NULL"
+                    ))
+                    conn.execute(text(
+                        "UPDATE queue_tasks SET organization_id = ("
+                        "SELECT workflows.organization_id FROM workflow_runs "
+                        "JOIN workflows ON workflows.id = workflow_runs.workflow_id "
+                        "WHERE workflow_runs.id = queue_tasks.workflow_run_id"
+                        ") WHERE organization_id IS NULL AND workflow_run_id IS NOT NULL"
+                    ))
+                if not _sqlite_column_exists(conn, "queue_tasks", "created_by"):
+                    conn.execute(text("ALTER TABLE queue_tasks ADD COLUMN created_by INTEGER REFERENCES users(id) ON DELETE SET NULL"))
+                if not _sqlite_column_exists(conn, "queue_tasks", "next_retry_at"):
+                    conn.execute(text("ALTER TABLE queue_tasks ADD COLUMN next_retry_at DATETIME"))
 
     _ensure_sqlite_schema()
+
+def ensure_schema_columns():
+    """Idempotently add new columns to existing SQLite or PostgreSQL tables."""
+    if DATABASE_URL.startswith("sqlite"):
+        _ensure_sqlite_schema()
+        return
+
+    with engine.begin() as conn:
+        if conn.execute(text("SELECT to_regclass('public.users')")).scalar():
+            conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE"))
+            conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN DEFAULT FALSE"))
+        if conn.execute(text("SELECT to_regclass('public.documents')")).scalar():
+            conn.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE"))
+            conn.execute(text(
+                "UPDATE documents SET organization_id = users.organization_id "
+                "FROM users WHERE users.id = documents.owner_id AND documents.organization_id IS NULL"
+            ))
+        if conn.execute(text("SELECT to_regclass('public.agent_tasks')")).scalar():
+            conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP"))
+            conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE"))
+            conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id) ON DELETE SET NULL"))
+        if conn.execute(text("SELECT to_regclass('public.queue_tasks')")).scalar():
+            conn.execute(text("ALTER TABLE queue_tasks ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE"))
+            conn.execute(text("ALTER TABLE queue_tasks ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id) ON DELETE SET NULL"))
+            conn.execute(text("ALTER TABLE queue_tasks ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMP"))
+
 
 SessionLocal = sessionmaker(
     autocommit=False,

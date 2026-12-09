@@ -1,64 +1,161 @@
+import asyncio
+from contextlib import asynccontextmanager
 import json
-from fastapi import FastAPI, Request, Response
+import os
+from typing import Optional
+
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 import httpx
 
-app = FastAPI(title="API Gateway Proxy")
-TARGET_BASE = "http://localhost:8000/api/v1"
+TARGET_BASE = os.getenv("GATEWAY_TARGET_BASE", "http://localhost:8000/api/v1").rstrip("/")
+
+_HOP_BY_HOP_HEADERS = {
+    "content-length",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+}
+
+_http_client: Optional[httpx.AsyncClient] = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _http_client
+    _http_client = httpx.AsyncClient(
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
+        follow_redirects=True,
+    )
+    try:
+        yield
+    finally:
+        if _http_client is not None:
+            await _http_client.aclose()
+            _http_client = None
+
+
+app = FastAPI(title="API Gateway Proxy", lifespan=lifespan)
+
+
+async def _get_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
+            follow_redirects=True,
+        )
+    return _http_client
+
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
 async def proxy(path: str, request: Request):
     url = f"{TARGET_BASE}/{path}"
-    headers = dict(request.headers)
-    headers.pop("host", None)
-
-    body = await request.body()
-    async with httpx.AsyncClient() as client:
-        try:
-            response = await client.request(
-                request.method,
-                url,
-                headers=headers,
-                content=body,
-                params=request.query_params,
-                follow_redirects=True,
-                timeout=30.0,
-            )
-        except httpx.RequestError as exc:
-            return Response(
-                content=json.dumps({"detail": f"Gateway request failed: {exc}"}),
-                status_code=502,
-                media_type="application/json"
-            )
-
-    forwarded_headers = {
-        key: value
-        for key, value in response.headers.items()
-        if key.lower() not in {
-            "content-length",
-            "connection",
-            "keep-alive",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "te",
-            "trailers",
-            "transfer-encoding",
-            "upgrade",
-        }
+    headers = {
+        k: v
+        for k, v in request.headers.items()
+        if k.lower() not in (_HOP_BY_HOP_HEADERS | {"host"})
     }
+    body = await request.body()
+    client = await _get_client()
 
-    if response.status_code >= 400 and "application/json" not in response.headers.get("content-type", ""):
+    upstream_req = client.build_request(
+        request.method,
+        url,
+        headers=headers,
+        content=body,
+        params=request.query_params,
+    )
+
+    try:
+        upstream_resp = await client.send(upstream_req, stream=True)
+    except httpx.RequestError as exc:
         return Response(
-            content=json.dumps({
-                "detail": response.text.strip()[:200],
-                "status_code": response.status_code,
-            }),
-            status_code=response.status_code,
+            content=json.dumps({"detail": f"Gateway request failed: {exc}"}),
+            status_code=502,
             media_type="application/json",
         )
 
-    return Response(
-        content=response.content,
-        status_code=response.status_code,
+    forwarded_headers = {
+        key: value
+        for key, value in upstream_resp.headers.items()
+        if key.lower() not in _HOP_BY_HOP_HEADERS
+    }
+    content_type = upstream_resp.headers.get("content-type", "")
+
+    if (
+        upstream_resp.status_code >= 400
+        and "application/json" not in content_type
+        and "text/event-stream" not in content_type
+    ):
+        try:
+            raw = await upstream_resp.aread()
+        finally:
+            await upstream_resp.aclose()
+        return Response(
+            content=json.dumps(
+                {
+                    "detail": raw.decode("utf-8", errors="replace").strip()[:200],
+                    "status_code": upstream_resp.status_code,
+                }
+            ),
+            status_code=upstream_resp.status_code,
+            media_type="application/json",
+        )
+
+    return StreamingResponse(
+        upstream_resp.aiter_raw(),
+        status_code=upstream_resp.status_code,
         headers=forwarded_headers,
-        media_type=response.headers.get("content-type")
+        media_type=content_type or None,
+        background=BackgroundTask(upstream_resp.aclose),
     )
+
+
+@app.websocket("/{path:path}")
+async def proxy_websocket(path: str, websocket: WebSocket):
+    try:
+        import websockets
+    except ImportError:
+        await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+        return
+
+    ws_base = TARGET_BASE.replace("https://", "wss://").replace("http://", "ws://")
+    query = websocket.url.query
+    upstream_url = f"{ws_base}/{path}" + (f"?{query}" if query else "")
+
+    await websocket.accept()
+    try:
+        async with websockets.connect(upstream_url) as upstream_ws:
+            async def client_to_upstream():
+                try:
+                    while True:
+                        msg = await websocket.receive_text()
+                        await upstream_ws.send(msg)
+                except WebSocketDisconnect:
+                    await upstream_ws.close()
+
+            async def upstream_to_client():
+                try:
+                    async for msg in upstream_ws:
+                        if isinstance(msg, bytes):
+                            await websocket.send_bytes(msg)
+                        else:
+                            await websocket.send_text(msg)
+                except Exception:
+                    pass
+
+            await asyncio.gather(client_to_upstream(), upstream_to_client())
+    except Exception:
+        try:
+            await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
+        except Exception:
+            pass

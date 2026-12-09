@@ -1,8 +1,10 @@
+import hashlib
+import os
 import threading
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 try:
     import faiss
@@ -17,12 +19,16 @@ import models
 EMBED_DIM = gemini_client.EMBED_DIM
 
 _index_lock = threading.RLock()
-_faiss_index = None
-_id_map: List[int] = []
+# Per-organization FAISS indexes so one tenant's corpus cannot crowd out another's.
+_org_indexes: Dict[Optional[int], Tuple[object, List[int]]] = {}
+_index_warmed = False
 
 
 def _mock_embedding(text: str) -> np.ndarray:
-    state = np.random.RandomState(abs(hash(text)) % (2**32))
+    # Use deterministic SHA-256 instead of Python's per-process randomized hash().
+    digest = hashlib.sha256(text.encode("utf-8", errors="ignore")).digest()
+    seed = int.from_bytes(digest[:4], "big")
+    state = np.random.RandomState(seed)
     vec = state.randn(EMBED_DIM)
     norm = np.linalg.norm(vec)
     return (vec / norm if norm > 0 else vec).astype(np.float32)
@@ -46,66 +52,123 @@ def get_embeddings_batch(
         return []
 
     if not gemini_client.is_configured():
-        return [_mock_embedding(t) for t in texts]
+        allow_mock = os.getenv("ALLOW_MOCK_EMBEDDINGS")
+        if allow_mock is None:
+            allow_mock = "true" if os.getenv("ENV", "development").lower() == "development" else "false"
+        if allow_mock.strip().lower() in {"1", "true", "yes"}:
+            return [_mock_embedding(t) for t in texts]
+        raise RuntimeError("GEMINI_API_KEY is not configured and mock embeddings are disabled.")
 
-    try:
-        vectors = gemini_client.embed_texts(
-            texts, task_type=task_type, dimensions=EMBED_DIM
-        )
-        return [np.array(v, dtype=np.float32) for v in vectors]
-    except Exception as e:
-        print(f"Gemini batch embedding error: {e}. Falling back to per-chunk mock.")
-        return [_mock_embedding(t) for t in texts]
-
-
-def _ensure_faiss_index():
-    global _faiss_index, _id_map
-    if _faiss_index is None and HAS_FAISS:
-        _faiss_index = faiss.IndexFlatIP(EMBED_DIM)
-        _id_map = []
+    vectors = gemini_client.embed_texts(
+        texts, task_type=task_type, dimensions=EMBED_DIM
+    )
+    return [np.array(v, dtype=np.float32) for v in vectors]
 
 
-def _add_to_faiss_index(chunk_ids: List[int], vectors: List[np.ndarray]):
+def reset_faiss_index():
+    """Clear in-memory FAISS indexes (useful in tests or index rebuilds)."""
+    global _index_warmed
+    with _index_lock:
+        _org_indexes.clear()
+        _index_warmed = False
+
+
+def rebuild_org_faiss_index(db: Session, organization_id: Optional[int]):
+    """Rebuild the in-memory FAISS index for a single organization (e.g. after document deletion)."""
+    if not HAS_FAISS or organization_id is None:
+        return
+    rows = (
+        db.query(models.DocumentChunk)
+        .join(models.Document, models.DocumentChunk.document_id == models.Document.id)
+        .filter(models.Document.organization_id == organization_id)
+        .all()
+    )
+    with _index_lock:
+        if not rows:
+            _org_indexes.pop(organization_id, None)
+            return
+        ids = [chunk.id for chunk in rows]
+        vecs = [_chunk_to_vec(chunk.embedding) for chunk in rows]
+        index = faiss.IndexFlatIP(EMBED_DIM)
+        mat = np.array(vecs, dtype=np.float32)
+        faiss.normalize_L2(mat)
+        index.add(mat)
+        _org_indexes[organization_id] = (index, ids)
+
+
+def _ensure_org_index(org_id: Optional[int]):
+    if org_id not in _org_indexes and HAS_FAISS:
+        _org_indexes[org_id] = (faiss.IndexFlatIP(EMBED_DIM), [])
+    return _org_indexes.get(org_id)
+
+
+def _add_to_faiss_index(
+    chunk_ids: List[int],
+    vectors: List[np.ndarray],
+    organization_id: Optional[int] = None,
+):
     if not HAS_FAISS or not chunk_ids:
         return
     mat = np.array(vectors, dtype=np.float32)
     faiss.normalize_L2(mat)
     with _index_lock:
-        _ensure_faiss_index()
-        _faiss_index.add(mat)
-        _id_map.extend(chunk_ids)
+        entry = _ensure_org_index(organization_id)
+        if entry is None:
+            return
+        index, id_map = entry
+        index.add(mat)
+        id_map.extend(chunk_ids)
 
 
 def warm_faiss_index(db: Session):
-    """Build FAISS index from existing chunks on startup."""
+    """Build per-organization FAISS indexes from existing chunks on startup."""
     if not HAS_FAISS:
         return
-    global _faiss_index, _id_map
+    global _index_warmed
     with _index_lock:
-        if _faiss_index is not None and len(_id_map) > 0:
+        if _index_warmed:
             return
-        chunks = db.query(models.DocumentChunk).all()
-        _faiss_index = faiss.IndexFlatIP(EMBED_DIM)
-        _id_map = []
-        if not chunks:
-            return
-        vectors = []
-        for chunk in chunks:
-            vectors.append(_chunk_to_vec(chunk.embedding))
-            _id_map.append(chunk.id)
-        mat = np.array(vectors, dtype=np.float32)
-        faiss.normalize_L2(mat)
-        _faiss_index.add(mat)
+        rows = (
+            db.query(models.DocumentChunk, models.Document.organization_id)
+            .join(models.Document, models.DocumentChunk.document_id == models.Document.id)
+            .all()
+        )
+        _org_indexes.clear()
+        grouped: Dict[Optional[int], Tuple[List[int], List[np.ndarray]]] = {}
+        for chunk, org_id in rows:
+            ids, vecs = grouped.setdefault(org_id, ([], []))
+            ids.append(chunk.id)
+            vecs.append(_chunk_to_vec(chunk.embedding))
+
+        for org_id, (ids, vecs) in grouped.items():
+            index = faiss.IndexFlatIP(EMBED_DIM)
+            mat = np.array(vecs, dtype=np.float32)
+            faiss.normalize_L2(mat)
+            index.add(mat)
+            _org_indexes[org_id] = (index, ids)
+        _index_warmed = True
 
 
 def store_chunk(db: Session, document_id: int, chunk_text: str):
     store_chunks_batch(db, document_id, [chunk_text])
 
 
-def store_chunks_batch(db: Session, document_id: int, chunk_texts: List[str]):
+def store_chunks_batch(
+    db: Session,
+    document_id: int,
+    chunk_texts: List[str],
+    organization_id: Optional[int] = None,
+):
     texts = [t for t in chunk_texts if t.strip()]
     if not texts:
         return
+
+    if organization_id is None:
+        organization_id = (
+            db.query(models.Document.organization_id)
+            .filter(models.Document.id == document_id)
+            .scalar()
+        )
 
     embeddings = get_embeddings_batch(texts)
     is_sqlite = db.bind.dialect.name == "sqlite"
@@ -125,43 +188,85 @@ def store_chunks_batch(db: Session, document_id: int, chunk_texts: List[str]):
     chunk_ids = [c.id for c, _ in new_chunks]
     vectors = [v for _, v in new_chunks]
     db.commit()
-    _add_to_faiss_index(chunk_ids, vectors)
+    _add_to_faiss_index(chunk_ids, vectors, organization_id=organization_id)
 
 
 def _search_faiss(
-    db: Session, query_vec: np.ndarray, limit: int, document_id: Optional[int]
+    db: Session,
+    query_vec: np.ndarray,
+    limit: int,
+    document_id: Optional[int],
+    organization_id: Optional[int],
 ) -> List[Tuple[models.DocumentChunk, float]]:
+    if organization_id is None:
+        return _search_bruteforce(db, query_vec, limit, document_id, organization_id=None)
+
     with _index_lock:
-        if _faiss_index is None or len(_id_map) == 0:
+        if not _index_warmed:
             warm_faiss_index(db)
-        if _faiss_index is None or _faiss_index.ntotal == 0:
+        entry = _org_indexes.get(organization_id)
+        if not entry:
+            return []
+        index, id_map = entry
+        if index.ntotal == 0:
             return []
 
-        k = min(limit * 5, _faiss_index.ntotal)
+        k = min(limit * 5 if document_id is not None else limit, index.ntotal)
+        if document_id is not None:
+            k = index.ntotal  # Ensure filtered document search never misses matches
         q = query_vec.reshape(1, -1).astype(np.float32)
         faiss.normalize_L2(q)
-        scores, indices = _faiss_index.search(q, k)
+        scores, indices = index.search(q, k)
+
+        candidates: List[Tuple[int, float]] = []
+        for score, idx in zip(scores[0], indices[0]):
+            if idx < 0 or idx >= len(id_map):
+                continue
+            candidates.append((id_map[idx], float(score)))
+
+    if not candidates:
+        return []
+
+    candidate_ids = [cid for cid, _ in candidates]
+    chunk_rows = (
+        db.query(models.DocumentChunk)
+        .options(joinedload(models.DocumentChunk.document))
+        .join(models.Document, models.DocumentChunk.document_id == models.Document.id)
+        .filter(
+            models.DocumentChunk.id.in_(candidate_ids),
+            models.Document.organization_id == organization_id,
+        )
+        .all()
+    )
+    chunk_by_id = {c.id: c for c in chunk_rows}
 
     results = []
-    for score, idx in zip(scores[0], indices[0]):
-        if idx < 0:
-            continue
-        chunk_id = _id_map[idx]
-        chunk = db.query(models.DocumentChunk).filter(models.DocumentChunk.id == chunk_id).first()
+    for cid, score in candidates:
+        chunk = chunk_by_id.get(cid)
         if not chunk:
             continue
         if document_id is not None and chunk.document_id != document_id:
             continue
-        results.append((chunk, float(score)))
+        results.append((chunk, score))
         if len(results) >= limit:
             break
     return results
 
 
 def _search_bruteforce(
-    db: Session, query_vec: np.ndarray, limit: int, document_id: Optional[int]
+    db: Session,
+    query_vec: np.ndarray,
+    limit: int,
+    document_id: Optional[int],
+    organization_id: Optional[int] = None,
 ) -> List[Tuple[models.DocumentChunk, float]]:
-    q = db.query(models.DocumentChunk)
+    q = (
+        db.query(models.DocumentChunk)
+        .options(joinedload(models.DocumentChunk.document))
+        .join(models.Document, models.DocumentChunk.document_id == models.Document.id)
+    )
+    if organization_id is not None:
+        q = q.filter(models.Document.organization_id == organization_id)
     if document_id is not None:
         q = q.filter(models.DocumentChunk.document_id == document_id)
     chunks = q.all()
@@ -183,12 +288,22 @@ def _search_bruteforce(
 
 
 def search_semantic(
-    db: Session, query: str, limit: int = 5, document_id: int = None
+    db: Session,
+    query: str,
+    limit: int = 5,
+    document_id: Optional[int] = None,
+    organization_id: Optional[int] = None,
 ) -> List[Tuple[models.DocumentChunk, float]]:
     query_vec = get_embedding(query)
 
     if db.bind.dialect.name == "postgresql":
-        q = db.query(models.DocumentChunk)
+        q = (
+            db.query(models.DocumentChunk)
+            .options(joinedload(models.DocumentChunk.document))
+            .join(models.Document, models.DocumentChunk.document_id == models.Document.id)
+        )
+        if organization_id is not None:
+            q = q.filter(models.Document.organization_id == organization_id)
         if document_id is not None:
             q = q.filter(models.DocumentChunk.document_id == document_id)
         chunks = (
@@ -206,6 +321,6 @@ def search_semantic(
         return results
 
     if HAS_FAISS:
-        return _search_faiss(db, query_vec, limit, document_id)
+        return _search_faiss(db, query_vec, limit, document_id, organization_id)
 
-    return _search_bruteforce(db, query_vec, limit, document_id)
+    return _search_bruteforce(db, query_vec, limit, document_id, organization_id)

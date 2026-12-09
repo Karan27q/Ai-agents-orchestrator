@@ -1,16 +1,18 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   GitBranch, Plus, Save, Play, X, Trash2, ArrowRight, Settings, 
-  Terminal, Shield, FileCode, CheckCircle, RefreshCw, Layers
+  Terminal, Shield, FileCode, CheckCircle, RefreshCw, Layers, Clock
 } from 'lucide-react';
 
-export function WorkflowsView({ apiFetch, user }) {
+export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun }) {
   const [workflows, setWorkflows] = useState([]);
   const [activeWorkflow, setActiveWorkflow] = useState(null);
   const [activeRun, setActiveRun] = useState(null);
   const [logs, setLogs] = useState([]);
   const [isBuilding, setIsBuilding] = useState(false);
   const [showLogsModal, setShowLogsModal] = useState(false);
+  const [historyWorkflow, setHistoryWorkflow] = useState(null);
+  const [workflowRuns, setWorkflowRuns] = useState([]);
   
   // Builder state
   const [nodes, setNodes] = useState([]);
@@ -22,6 +24,10 @@ export function WorkflowsView({ apiFetch, user }) {
 
   const dragNodeRef = useRef(null);
   const dragOffsetRef = useRef({ x: 0, y: 0 });
+  const canvasRef = useRef(null);
+
+  const canEdit = ['Super Admin', 'Org Admin', 'Workflow Developer', 'Research Manager'].includes(user?.role);
+  const canDelete = ['Super Admin', 'Org Admin'].includes(user?.role);
 
   const loadWorkflows = async () => {
     try {
@@ -36,19 +42,34 @@ export function WorkflowsView({ apiFetch, user }) {
     loadWorkflows();
   }, []);
 
-  // Poll active run logs if a run is running
   useEffect(() => {
-    if (!activeRun || activeRun.status === 'completed' || activeRun.status === 'failed') return;
-    
-    const interval = setInterval(async () => {
-      try {
-        const runData = await apiFetch(`/workflows/runs/${activeRun.id}`);
+    if (!initialRunId) return;
+    apiFetch(`/workflows/runs/${initialRunId}`)
+      .then((runData) => {
         setActiveRun(runData);
         setLogs(runData.logs ? runData.logs.split('\n') : []);
-        
+        setShowLogsModal(true);
+      })
+      .catch((err) => console.error(err))
+      .finally(() => {
+        if (onClearInitialRun) onClearInitialRun();
+      });
+  }, [initialRunId]);
+
+  // Poll active run logs only while the modal is open and the run is still active
+  useEffect(() => {
+    if (!showLogsModal || !activeRun || activeRun.status === 'completed' || activeRun.status === 'failed') return;
+
+    const runId = activeRun.id;
+    const interval = setInterval(async () => {
+      try {
+        const runData = await apiFetch(`/workflows/runs/${runId}`);
+        setActiveRun(runData);
+        setLogs(runData.logs ? runData.logs.split('\n') : []);
+
         if (runData.status === 'completed' || runData.status === 'failed') {
           clearInterval(interval);
-          loadWorkflows(); // Refresh run count or active status
+          loadWorkflows();
         }
       } catch (err) {
         console.error(err);
@@ -56,7 +77,7 @@ export function WorkflowsView({ apiFetch, user }) {
     }, 1500);
 
     return () => clearInterval(interval);
-  }, [activeRun]);
+  }, [showLogsModal, activeRun?.id, activeRun?.status]);
 
   const handleCreateNew = () => {
     setWfName('New Automation Workflow');
@@ -135,12 +156,30 @@ export function WorkflowsView({ apiFetch, user }) {
     }
   };
 
+  const handleViewHistory = async (wf) => {
+    try {
+      const runs = await apiFetch(`/workflows/${wf.id}/runs`);
+      setHistoryWorkflow(wf);
+      setWorkflowRuns(runs);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  const openRunLogs = (run) => {
+    setActiveRun(run);
+    setLogs(run.logs ? run.logs.split('\n') : ['No logs recorded yet.']);
+    setHistoryWorkflow(null);
+    setShowLogsModal(true);
+  };
+
   // Node Dragger Handlers
   const handleNodeMouseDown = (e, node) => {
+    const canvasRect = canvasRef.current?.getBoundingClientRect();
     dragNodeRef.current = node.id;
     dragOffsetRef.current = {
-      x: e.clientX - node.x,
-      y: e.clientY - node.y
+      x: (canvasRect ? e.clientX - canvasRect.left : e.clientX) - node.x,
+      y: (canvasRect ? e.clientY - canvasRect.top : e.clientY) - node.y,
     };
     e.stopPropagation();
   };
@@ -148,18 +187,19 @@ export function WorkflowsView({ apiFetch, user }) {
   const handleCanvasMouseMove = (e) => {
     if (!dragNodeRef.current) return;
     const canvasRect = e.currentTarget.getBoundingClientRect();
-    
-    // Bounds check and offset adjustment
-    let newX = e.clientX - dragOffsetRef.current.x;
-    let newY = e.clientY - dragOffsetRef.current.y;
+
+    let newX = (e.clientX - canvasRect.left) - dragOffsetRef.current.x;
+    let newY = (e.clientY - canvasRect.top) - dragOffsetRef.current.y;
 
     // Grid snap (15px)
     newX = Math.round(newX / 15) * 15;
     newY = Math.round(newY / 15) * 15;
 
-    // Constraint within canvas size
-    newX = Math.max(10, Math.min(newX, 900));
-    newY = Math.max(10, Math.min(newY, 500));
+    // Dynamic bounds based on actual canvas dimensions
+    const maxX = Math.max(200, Math.floor(canvasRect.width - 190));
+    const maxY = Math.max(150, Math.floor(canvasRect.height - 100));
+    newX = Math.max(10, Math.min(newX, maxX));
+    newY = Math.max(10, Math.min(newY, maxY));
 
     setNodes(prev => prev.map(n => n.id === dragNodeRef.current ? { ...n, x: newX, y: newY } : n));
   };
@@ -226,9 +266,9 @@ export function WorkflowsView({ apiFetch, user }) {
     // Prevent duplicate edges
     const exists = edges.some(e => e.source === connectionSource && e.target === targetId);
     if (!exists) {
-      // For conditionals, let's prompt or specify handles
+      // Only conditional nodes carry branch handles ('true' / 'false')
       const isConditional = nodes.find(n => n.id === connectionSource)?.type === 'conditional';
-      let handle = 'true';
+      let handle = null;
       if (isConditional) {
         const wantsTrue = confirm('Connect as the [TRUE] branch? (Cancel for [FALSE])');
         handle = wantsTrue ? 'true' : 'false';
@@ -243,6 +283,14 @@ export function WorkflowsView({ apiFetch, user }) {
     setConnectionSource(null);
   };
 
+  const formatRunResults = (rawResults) => {
+    try {
+      return JSON.stringify(JSON.parse(rawResults), null, 2);
+    } catch {
+      return String(rawResults);
+    }
+  };
+
   const removeEdge = (edgeIdx) => {
     setEdges(prev => prev.filter((_, idx) => idx !== edgeIdx));
   };
@@ -254,6 +302,12 @@ export function WorkflowsView({ apiFetch, user }) {
     setSelectedNode(prev => ({ ...prev, data: updatedData }));
   };
 
+  const updateNodeLabel = (label) => {
+    if (!selectedNode) return;
+    setNodes(prev => prev.map(n => n.id === selectedNode.id ? { ...n, label } : n));
+    setSelectedNode(prev => ({ ...prev, label }));
+  };
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto h-full flex flex-col">
       {/* Page Header */}
@@ -262,7 +316,7 @@ export function WorkflowsView({ apiFetch, user }) {
           <h1 className="text-3xl font-extrabold text-white tracking-tight">Workflows</h1>
           <p className="text-zinc-400 mt-2 text-sm">Visual DAG runner optimized for low-resource environments.</p>
         </div>
-        {!isBuilding && (
+        {!isBuilding && canEdit && (
           <button
             onClick={handleCreateNew}
             className="flex items-center gap-2 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs transition-colors shadow-lg shadow-indigo-600/20"
@@ -281,12 +335,20 @@ export function WorkflowsView({ apiFetch, user }) {
             
             {/* Canvas Sub Header / Tools */}
             <div className="h-14 border-b border-zinc-800/80 px-6 flex items-center justify-between z-10 bg-zinc-950/40">
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 flex-1 min-w-0 mr-4">
                 <input
                   type="text"
                   value={wfName}
                   onChange={e => setWfName(e.target.value)}
+                  placeholder="Workflow name"
                   className="bg-transparent border-b border-transparent hover:border-zinc-700 focus:border-indigo-500 focus:outline-none text-white font-bold text-sm"
+                />
+                <input
+                  type="text"
+                  value={wfDesc}
+                  onChange={e => setWfDesc(e.target.value)}
+                  placeholder="Description..."
+                  className="bg-transparent border-b border-transparent hover:border-zinc-700 focus:border-indigo-500 focus:outline-none text-zinc-400 text-xs flex-1 min-w-0"
                 />
               </div>
               <div className="flex items-center gap-2">
@@ -336,8 +398,10 @@ export function WorkflowsView({ apiFetch, user }) {
 
             {/* Canvas Body */}
             <div 
+              ref={canvasRef}
               onMouseMove={handleCanvasMouseMove}
               onMouseUp={handleCanvasMouseUp}
+              onMouseLeave={handleCanvasMouseUp}
               className="flex-1 bg-[radial-gradient(#1f2937_1px,transparent_1px)] [background-size:16px_16px] relative cursor-crosshair overflow-hidden select-none"
             >
               {/* Connection Edges Canvas SVG layer */}
@@ -434,8 +498,11 @@ export function WorkflowsView({ apiFetch, user }) {
 
                     {/* Node Body details */}
                     <div 
-                      onClick={() => {
-                        if (connectionSource) completeConnection(node.id);
+                      onClick={(e) => {
+                        if (connectionSource) {
+                          completeConnection(node.id);
+                          e.stopPropagation();
+                        }
                       }}
                       className={`p-3 text-[10px] text-zinc-400 space-y-1 min-h-12 flex flex-col justify-center ${
                         connectionSource && connectionSource !== node.id ? 'hover:bg-indigo-600/10 cursor-pointer' : ''
@@ -471,8 +538,13 @@ export function WorkflowsView({ apiFetch, user }) {
             {selectedNode ? (
               <div className="space-y-4 text-xs">
                 <div>
-                  <p className="text-[10px] text-zinc-500 font-semibold uppercase">Node Type</p>
-                  <p className="text-white font-bold mt-1 text-sm">{selectedNode.label}</p>
+                  <label className="block text-[10px] text-zinc-500 font-semibold uppercase mb-1">Node Label</label>
+                  <input
+                    type="text"
+                    value={selectedNode.label}
+                    onChange={e => updateNodeLabel(e.target.value)}
+                    className="w-full bg-zinc-900 border border-zinc-800 rounded p-2 text-white font-semibold"
+                  />
                 </div>
 
                 {selectedNode.type === 'http_request' && (
@@ -486,6 +558,9 @@ export function WorkflowsView({ apiFetch, user }) {
                       >
                         <option value="GET">GET</option>
                         <option value="POST">POST</option>
+                        <option value="PUT">PUT</option>
+                        <option value="PATCH">PATCH</option>
+                        <option value="DELETE">DELETE</option>
                       </select>
                     </div>
                     <div>
@@ -506,9 +581,9 @@ export function WorkflowsView({ apiFetch, user }) {
                         className="w-full bg-zinc-900 border border-zinc-800 rounded p-2 text-white font-mono"
                       />
                     </div>
-                    {selectedNode.data.method === 'POST' && (
+                    {['POST', 'PUT', 'PATCH', 'DELETE'].includes(selectedNode.data.method) && (
                       <div>
-                        <label className="block text-[10px] text-zinc-500 font-semibold uppercase mb-1">Post Body</label>
+                        <label className="block text-[10px] text-zinc-500 font-semibold uppercase mb-1">Request Body</label>
                         <textarea 
                           rows="3" 
                           value={selectedNode.data.body} 
@@ -588,7 +663,12 @@ export function WorkflowsView({ apiFetch, user }) {
                         className="w-full bg-zinc-900 border border-zinc-800 rounded p-2 text-white"
                       >
                         <option value="equals">Equals</option>
+                        <option value="not_equals">Not Equals</option>
                         <option value="contains">Contains</option>
+                        <option value="not_contains">Does Not Contain</option>
+                        <option value="greater_than">Greater Than</option>
+                        <option value="less_than">Less Than</option>
+                        <option value="regex">Regex Match</option>
                       </select>
                     </div>
                     <div>
@@ -617,12 +697,14 @@ export function WorkflowsView({ apiFetch, user }) {
               <GitBranch className="w-12 h-12 text-zinc-600 mx-auto mb-4" />
               <h3 className="text-white font-bold">No Workflows Configured</h3>
               <p className="text-zinc-500 text-xs mt-1">Create your first DAG-based AI automation sequence.</p>
-              <button 
-                onClick={handleCreateNew}
-                className="mt-6 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs"
-              >
-                Get Started
-              </button>
+              {canEdit && (
+                <button 
+                  onClick={handleCreateNew}
+                  className="mt-6 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs"
+                >
+                  Get Started
+                </button>
+              )}
             </div>
           ) : (
             workflows.map(wf => (
@@ -638,33 +720,90 @@ export function WorkflowsView({ apiFetch, user }) {
                 </div>
 
                 <div className="flex items-center justify-between border-t border-zinc-800/80 pt-4 mt-6">
-                  <button 
-                    onClick={() => handleDelete(wf.id)}
-                    className="text-zinc-500 hover:text-red-400 p-1.5"
-                    title="Delete Workflow"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-1">
+                    {canDelete && (
+                      <button 
+                        onClick={() => handleDelete(wf.id)}
+                        className="text-zinc-500 hover:text-red-400 p-1.5"
+                        title="Delete Workflow"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                    <button
+                      onClick={() => handleViewHistory(wf)}
+                      className="text-zinc-400 hover:text-white p-1.5 flex items-center gap-1 text-xs"
+                      title="Run History"
+                    >
+                      <Clock className="w-4 h-4" />
+                      <span>Runs</span>
+                    </button>
+                  </div>
 
                   <div className="flex items-center gap-2">
-                    <button 
-                      onClick={() => handleEdit(wf)}
-                      className="px-3 py-1.5 bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 text-white font-bold rounded-lg text-xs"
-                    >
-                      Configure
-                    </button>
-                    <button 
-                      onClick={() => handleRun(wf.id)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-lg text-xs"
-                    >
-                      <Play className="w-3 h-3 fill-current" />
-                      <span>Execute</span>
-                    </button>
+                    {canEdit && (
+                      <>
+                        <button 
+                          onClick={() => handleEdit(wf)}
+                          className="px-3 py-1.5 bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 text-white font-bold rounded-lg text-xs"
+                        >
+                          Configure
+                        </button>
+                        <button 
+                          onClick={() => handleRun(wf.id)}
+                          className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-lg text-xs"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                          <span>Execute</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
             ))
           )}
+        </div>
+      )}
+
+      {/* Workflow Run History Modal */}
+      {historyWorkflow && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl glass rounded-2xl flex flex-col max-h-[500px] shadow-2xl">
+            <div className="h-14 border-b border-zinc-800/80 px-6 flex items-center justify-between">
+              <span className="text-sm font-bold text-white">Run History — {historyWorkflow.name}</span>
+              <button onClick={() => setHistoryWorkflow(null)} className="text-zinc-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 overflow-y-auto space-y-2">
+              {workflowRuns.length === 0 ? (
+                <p className="text-xs text-zinc-500 text-center py-8">No runs recorded for this workflow yet.</p>
+              ) : (
+                workflowRuns.map((run) => (
+                  <div key={run.id} className="flex items-center justify-between p-3 bg-zinc-950/40 border border-zinc-800 rounded-xl text-xs">
+                    <div>
+                      <span className="text-white font-bold">Run #{run.id}</span>
+                      <span className="text-zinc-500 ml-3">{new Date(run.started_at).toLocaleString()}</span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className={`px-2 py-0.5 rounded-full font-bold text-[9px] uppercase border ${
+                        run.status === 'completed' ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' :
+                        run.status === 'running' ? 'bg-indigo-500/10 border-indigo-500/20 text-indigo-400' :
+                        'bg-red-500/10 border-red-500/20 text-red-400'
+                      }`}>{run.status}</span>
+                      <button
+                        onClick={() => openRunLogs(run)}
+                        className="text-indigo-400 hover:text-indigo-300 font-bold"
+                      >
+                        View Logs
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -710,7 +849,7 @@ export function WorkflowsView({ apiFetch, user }) {
               <div className="p-4 border-t border-zinc-800 bg-zinc-900/40">
                 <h4 className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">Final Output Variables</h4>
                 <pre className="bg-zinc-950/60 p-3 rounded-lg border border-zinc-800 text-[10px] text-indigo-300 overflow-x-auto font-mono max-h-24">
-                  {JSON.stringify(JSON.parse(activeRun.results), null, 2)}
+                  {formatRunResults(activeRun.results)}
                 </pre>
               </div>
             )}

@@ -1,14 +1,14 @@
 import os
-import shutil
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, Query
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from typing import List
 import datetime
 
 from database import get_db
 import models
 import auth
+import iam
 import vector_store
 import task_queue
 
@@ -17,17 +17,53 @@ router = APIRouter(prefix="/files", tags=["files"])
 # Local directory to store uploaded files
 UPLOAD_DIR = "./uploaded_files"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))  # 25 MB default
+
 
 class DocumentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     owner_id: int
+    organization_id: int | None = None
     file_name: str
     file_type: str
     embedding_status: str
     created_at: datetime.datetime
 
-    class Config:
-        from_attributes = True
+_TEXT_EXTENSIONS = {".txt", ".md", ".json", ".csv", ".log", ".yaml", ".yml", ".xml"}
+
+
+def extract_text_from_file(file_path: str) -> str:
+    """Extract plain text from supported document formats; fail loudly otherwise."""
+    _, ext = os.path.splitext(file_path)
+    ext = ext.lower()
+
+    if ext in _TEXT_EXTENSIONS:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+        if not text.strip():
+            raise ValueError("Uploaded text file is empty.")
+        return text
+
+    if ext == ".pdf":
+        try:
+            import pypdf
+        except ImportError as exc:
+            raise RuntimeError(
+                "PDF extraction requires 'pypdf'. Install pypdf in the backend environment."
+            ) from exc
+
+        reader = pypdf.PdfReader(file_path)
+        pages_text = [(page.extract_text() or "").strip() for page in reader.pages]
+        text = "\n\n".join(p for p in pages_text if p)
+        if not text.strip():
+            raise ValueError("No extractable text found in PDF document.")
+        return text
+
+    raise ValueError(
+        f"Unsupported file type '{ext or 'unknown'}'. Supported formats: {', '.join(sorted(_TEXT_EXTENSIONS | {'.pdf'}))}"
+    )
+
 
 def process_file_in_background(db_session_factory, document_id: int, file_path: str):
     """
@@ -44,23 +80,11 @@ def process_file_in_background(db_session_factory, document_id: int, file_path: 
         doc.embedding_status = "processing"
         db.commit()
 
-        # 1. Text extraction
-        text = ""
-        _, ext = os.path.splitext(file_path)
-        ext = ext.lower()
-        
-        if ext in [".txt", ".md", ".json", ".csv"]:
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                text = f.read()
-        else:
-            # Simple fallback for binary files or PDF/Word files:
-            # In a real environment, we'd use pypdf or python-docx.
-            # To be lightweight and prevent errors, we'll try reading printable characters
-            # or mock a rich extraction text.
-            text = f"This is extracted text content from binary file {doc.file_name}.\n"
-            text += "Artificial Intelligence (AI) and Machine Learning (ML) are transforming modern industries. "
-            text += "Workflows enable connecting APIs, agents, and data retrieval in a unified pipeline."
-            
+        # 1. Text extraction (permanent errors skip retries)
+        try:
+            text = extract_text_from_file(file_path)
+        except (ValueError, RuntimeError) as exc:
+            raise task_queue.NonRetryableTaskError(str(exc)) from exc
         doc.content = text
         db.commit()
 
@@ -79,37 +103,67 @@ def process_file_in_background(db_session_factory, document_id: int, file_path: 
                 start += chunk_size - overlap
 
         # 3. Batch embeddings & single commit
-        vector_store.store_chunks_batch(db, doc.id, chunks)
+        vector_store.store_chunks_batch(db, doc.id, chunks, organization_id=doc.organization_id)
                 
         doc.embedding_status = "completed"
         db.commit()
         print(f"Indexed document {doc.file_name} with {len(chunks)} chunks.")
+        try:
+            from routes.notifications import create_notification_sync
+            create_notification_sync(db, doc.owner_id, f"Document '{doc.file_name}' indexed ({len(chunks)} chunks).")
+        except Exception:
+            pass
     except Exception as e:
         print(f"Error processing document {document_id}: {str(e)}")
+        db.rollback()
         doc = db.query(models.Document).filter(models.Document.id == document_id).first()
         if doc:
             doc.embedding_status = "failed"
             db.commit()
+            try:
+                from routes.notifications import create_notification_sync
+                create_notification_sync(db, doc.owner_id, f"Document '{doc.file_name}' indexing failed.")
+            except Exception:
+                pass
+        raise
     finally:
         db.close()
 
 @router.post("/upload", response_model=DocumentResponse)
 async def upload_file(
+    request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.require_developer)
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.DOCUMENT, iam.Action.CREATE))
 ):
-    # Save file locally
-    safe_filename = "".join([c if c.isalnum() or c in [".", "-", "_"] else "_" for c in file.filename])
+    raw_name = os.path.basename(file.filename or "upload.bin")
+    safe_filename = "".join([c if c.isalnum() or c in [".", "-", "_"] else "_" for c in raw_name]) or "upload.bin"
     file_path = os.path.join(UPLOAD_DIR, f"{datetime.datetime.utcnow().timestamp()}_{safe_filename}")
-    
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
 
-    # Save Document record
+    total_bytes = 0
+    try:
+        with open(file_path, "wb") as buffer:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES} bytes.",
+                    )
+                buffer.write(chunk)
+    except Exception:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        raise
+
+    # Save Document record scoped to the user's organization
     doc = models.Document(
         owner_id=current_user.id,
-        file_name=file.filename,
+        organization_id=current_user.organization_id,
+        file_name=raw_name,
         file_path=file_path,
         file_type=file.content_type or "application/octet-stream",
         embedding_status="pending"
@@ -117,12 +171,15 @@ async def upload_file(
     db.add(doc)
     db.commit()
     db.refresh(doc)
+    iam.log_audit_sync(db, current_user, "document:create", "document", doc.id, request=request)
 
     # Enqueue background file processing on the persistent task queue
     await task_queue.enqueue_task(
         "document_embed",
         {"document_id": doc.id, "file_path": file_path},
         document_id=doc.id,
+        organization_id=current_user.organization_id,
+        created_by=current_user.id,
     )
 
     return doc
@@ -130,19 +187,55 @@ async def upload_file(
 @router.get("", response_model=List[DocumentResponse])
 def list_files(
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.get_current_user)
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.DOCUMENT, iam.Action.READ)),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
 ):
-    # For simplicity, list files uploaded by any user in the db.
-    # In a full multi-tenant app, we can filter by owner_id or organization_id.
-    return db.query(models.Document).all()
+    return (
+        db.query(models.Document)
+        .filter(models.Document.organization_id == current_user.organization_id)
+        .order_by(models.Document.created_at.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
 
 @router.get("/{document_id}", response_model=DocumentResponse)
 def get_document(
     document_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.get_current_user)
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.DOCUMENT, iam.Action.READ, "document_id"))
 ):
     doc = db.query(models.Document).filter(models.Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    iam.ensure_org_access(current_user, doc.organization_id)
     return doc
+
+
+@router.delete("/{document_id}")
+def delete_document(
+    request: Request,
+    document_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.DOCUMENT, iam.Action.DELETE, "document_id")),
+):
+    doc = db.query(models.Document).filter(models.Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    iam.ensure_org_access(current_user, doc.organization_id)
+
+    org_id = doc.organization_id
+    file_path = doc.file_path
+    db.delete(doc)
+    db.commit()
+
+    if file_path and os.path.exists(file_path):
+        try:
+            os.remove(file_path)
+        except OSError as exc:
+            print(f"Warning: could not remove file {file_path}: {exc}")
+
+    vector_store.rebuild_org_faiss_index(db, org_id)
+    iam.log_audit_sync(db, current_user, "document:delete", "document", document_id, request=request)
+    return {"message": "Document deleted successfully."}

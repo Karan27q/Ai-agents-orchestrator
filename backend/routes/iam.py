@@ -4,7 +4,7 @@ IAM Routes - Role and Permission Management
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from typing import List, Optional
 from datetime import datetime, timedelta
 
@@ -22,23 +22,19 @@ router = APIRouter(prefix="/iam", tags=["iam"])
 # ============================================================================
 
 class PermissionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     resource: str
     action: str
     description: Optional[str]
-    
-    class Config:
-        from_attributes = True
 
 
 class RoleResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     name: str
     description: Optional[str]
     permissions: List[PermissionResponse]
-    
-    class Config:
-        from_attributes = True
 
 
 class RoleAssignRequest(BaseModel):
@@ -55,6 +51,7 @@ class ResourcePermissionRequest(BaseModel):
 
 
 class ResourcePermissionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     user_id: int
     resource_type: str
@@ -63,23 +60,19 @@ class ResourcePermissionResponse(BaseModel):
     granted_by: Optional[int]
     granted_at: datetime
     expires_at: Optional[datetime]
-    
-    class Config:
-        from_attributes = True
 
 
 class UserPermissionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     user_id: int
     email: str
     role: str
     permissions: List[str]  # e.g., ["workflow:create", "workflow:read", ...]
     resource_permissions: List[ResourcePermissionResponse]
-    
-    class Config:
-        from_attributes = True
 
 
 class AuditLogResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     user_id: Optional[int]
     action: str
@@ -89,9 +82,6 @@ class AuditLogResponse(BaseModel):
     details: Optional[str]
     ip_address: Optional[str]
     created_at: datetime
-    
-    class Config:
-        from_attributes = True
 
 
 # ============================================================================
@@ -99,14 +89,14 @@ class AuditLogResponse(BaseModel):
 # ============================================================================
 
 @router.get("/users/{user_id}/permissions", response_model=UserPermissionResponse)
-async def get_user_permissions(
+def get_user_permissions(
     user_id: int,
     current_user: models.User = Depends(auth.get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Get all permissions for a user (role-based + resource-specific).
-    Only Admin or the user themselves can view this.
+    Only Admin (within their org, or Super Admin globally) or the user themselves can view this.
     """
     if not auth.is_admin(current_user) and current_user.id != user_id:
         raise HTTPException(
@@ -117,6 +107,7 @@ async def get_user_permissions(
     user = db.query(models.User).filter(models.User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    iam.ensure_org_access(current_user, user.organization_id)
     
     permissions = iam.get_user_role_permissions(db, user)
     resource_permissions = db.query(models.ResourcePermission).filter(
@@ -134,7 +125,7 @@ async def get_user_permissions(
 
 @router.post("/users/{user_id}/role", response_model=dict)
 @limiter.limit("10/minute")
-async def assign_user_role(
+def assign_user_role(
     request: Request,
     user_id: int,
     req: RoleAssignRequest,
@@ -142,7 +133,7 @@ async def assign_user_role(
     db: Session = Depends(get_db),
 ):
     """
-    Assign a role to a user. Only Admin can do this.
+    Assign a role to a user. Only Admin can do this within their organization.
     """
     if not auth.is_admin(current_user):
         raise HTTPException(
@@ -153,6 +144,14 @@ async def assign_user_role(
     user = db.query(models.User).filter(models.User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    iam.ensure_org_access(current_user, user.organization_id)
+
+    # Prevent Org Admin from modifying a Super Admin
+    if user.role == auth.ROLE_SUPER_ADMIN and current_user.role != auth.ROLE_SUPER_ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a Super Admin can modify another Super Admin",
+        )
     
     # Validate role
     valid_roles = list(auth.ALL_ROLES)
@@ -172,15 +171,17 @@ async def assign_user_role(
     old_role = user.role
     user.role = req.role
     db.commit()
+    auth.UserCache.invalidate(user.email)
     
     # Log audit
-    await iam.log_audit(
+    iam.log_audit_sync(
         db,
         current_user,
         "user:role_assign",
         "user",
         user_id,
         details={"old_role": old_role, "new_role": req.role},
+        request=request,
     )
     
     return {"message": f"User role updated to {req.role}", "user_id": user_id}
@@ -190,28 +191,64 @@ async def assign_user_role(
 # Resource-Level Permission Management
 # ============================================================================
 
+_ALLOWED_RESOURCE_TYPES = {"workflow", "document", "organization"}
+_ALLOWED_RESOURCE_PERMS = {"read", "write", "create", "update", "delete", "execute", "share"}
+
+
+def _get_resource_org_id(db: Session, resource_type: str, resource_id: int) -> Optional[int]:
+    if resource_type == "workflow":
+        wf = db.query(models.Workflow).filter(models.Workflow.id == resource_id).first()
+        return wf.organization_id if wf else None
+    if resource_type == "document":
+        doc = db.query(models.Document).filter(models.Document.id == resource_id).first()
+        return doc.organization_id if doc else None
+    if resource_type == "organization":
+        org = db.query(models.Organization).filter(models.Organization.id == resource_id).first()
+        return org.id if org else None
+    return None
+
+
 @router.post("/permissions/resource", response_model=ResourcePermissionResponse)
 @limiter.limit("20/minute")
-async def grant_resource_permission(
+def grant_resource_permission(
     request: Request,
     req: ResourcePermissionRequest,
     current_user: models.User = Depends(auth.get_current_user),
     db: Session = Depends(get_db),
 ):
     """
-    Grant a user specific permission on a resource.
-    Only Admin or resource owner can grant permissions.
+    Grant a user specific permission on a resource within the same organization.
+    Only Admin can grant permissions.
     """
     if not auth.is_admin(current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only administrators can grant resource permissions",
         )
+
+    if req.resource_type not in _ALLOWED_RESOURCE_TYPES:
+        raise HTTPException(status_code=400, detail="Invalid resource_type")
+    if req.permission not in _ALLOWED_RESOURCE_PERMS:
+        raise HTTPException(status_code=400, detail="Invalid permission")
+    if req.expires_in_days is not None and req.expires_in_days <= 0:
+        raise HTTPException(status_code=400, detail="expires_in_days must be positive")
     
-    # Validate target user exists
+    # Validate target user exists and is in the caller's org
     target_user = db.query(models.User).filter(models.User.id == req.user_id).first()
     if not target_user:
         raise HTTPException(status_code=404, detail="Target user not found")
+    iam.ensure_org_access(current_user, target_user.organization_id)
+
+    # Validate target resource exists and belongs to the same organization
+    resource_org_id = _get_resource_org_id(db, req.resource_type, req.resource_id)
+    if resource_org_id is None:
+        raise HTTPException(status_code=404, detail="Target resource not found")
+    iam.ensure_org_access(current_user, resource_org_id)
+    if target_user.organization_id != resource_org_id and current_user.role != auth.ROLE_SUPER_ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot grant permissions across organizations",
+        )
     
     # Check if permission already exists
     existing = db.query(models.ResourcePermission).filter(
@@ -245,10 +282,10 @@ async def grant_resource_permission(
     db.refresh(permission)
     
     # Log audit
-    await iam.log_audit(
+    iam.log_audit_sync(
         db,
         current_user,
-        f"permission:grant",
+        "permission:grant",
         req.resource_type,
         req.resource_id,
         details={
@@ -256,6 +293,7 @@ async def grant_resource_permission(
             "permission": req.permission,
             "expires_at": expires_at.isoformat() if expires_at else None,
         },
+        request=request,
     )
     
     return permission
@@ -263,14 +301,14 @@ async def grant_resource_permission(
 
 @router.delete("/permissions/resource/{permission_id}")
 @limiter.limit("20/minute")
-async def revoke_resource_permission(
+def revoke_resource_permission(
     request: Request,
     permission_id: int,
     current_user: models.User = Depends(auth.get_current_user),
     db: Session = Depends(get_db),
 ):
     """
-    Revoke a resource permission. Only Admin can do this.
+    Revoke a resource permission. Only Admin within the same org can do this.
     """
     if not auth.is_admin(current_user):
         raise HTTPException(
@@ -284,15 +322,20 @@ async def revoke_resource_permission(
     
     if not permission:
         raise HTTPException(status_code=404, detail="Permission not found")
+
+    target_user = db.query(models.User).filter(models.User.id == permission.user_id).first()
+    if target_user:
+        iam.ensure_org_access(current_user, target_user.organization_id)
     
     # Log audit before deletion
-    await iam.log_audit(
+    iam.log_audit_sync(
         db,
         current_user,
         "permission:revoke",
         permission.resource_type,
         permission.resource_id,
         details={"user_id": permission.user_id, "permission": permission.permission},
+        request=request,
     )
     
     db.delete(permission)
@@ -302,7 +345,7 @@ async def revoke_resource_permission(
 
 
 @router.get("/permissions/resource", response_model=List[ResourcePermissionResponse])
-async def list_resource_permissions(
+def list_resource_permissions(
     resource_type: Optional[str] = Query(None),
     resource_id: Optional[int] = Query(None),
     user_id: Optional[int] = Query(None),
@@ -311,11 +354,17 @@ async def list_resource_permissions(
 ):
     """
     List resource permissions with optional filtering.
-    Only Admin can list all; others can only see their own.
+    Super Admin sees all; Org Admin sees their org; others see only their own.
     """
     query = db.query(models.ResourcePermission)
-    
-    if not auth.is_admin(current_user):
+
+    if current_user.role == auth.ROLE_SUPER_ADMIN:
+        pass
+    elif auth.is_admin(current_user):
+        query = query.join(models.User, models.ResourcePermission.user_id == models.User.id).filter(
+            models.User.organization_id == current_user.organization_id
+        )
+    else:
         query = query.filter(models.ResourcePermission.user_id == current_user.id)
     
     if resource_type:
@@ -333,7 +382,7 @@ async def list_resource_permissions(
 # ============================================================================
 
 @router.get("/audit-logs", response_model=List[AuditLogResponse])
-async def list_audit_logs(
+def list_audit_logs(
     action: Optional[str] = Query(None),
     user_id: Optional[int] = Query(None),
     resource_type: Optional[str] = Query(None),
@@ -344,7 +393,7 @@ async def list_audit_logs(
 ):
     """
     List audit logs with optional filtering.
-    Only Admin can view audit logs.
+    Super Admin sees all logs; Org Admin sees logs for users in their organization.
     """
     if not auth.is_admin(current_user):
         raise HTTPException(
@@ -353,6 +402,10 @@ async def list_audit_logs(
         )
     
     query = db.query(models.AuditLog)
+    if current_user.role != auth.ROLE_SUPER_ADMIN:
+        query = query.join(models.User, models.AuditLog.user_id == models.User.id).filter(
+            models.User.organization_id == current_user.organization_id
+        )
     
     if action:
         query = query.filter(models.AuditLog.action == action)
@@ -361,19 +414,18 @@ async def list_audit_logs(
     if resource_type:
         query = query.filter(models.AuditLog.resource_type == resource_type)
     
-    total = query.count()
     logs = query.order_by(models.AuditLog.created_at.desc()).offset(offset).limit(limit).all()
     
     return logs
 
 
 @router.get("/audit-logs/stats", response_model=dict)
-async def get_audit_stats(
+def get_audit_stats(
     current_user: models.User = Depends(auth.get_current_user),
     db: Session = Depends(get_db),
 ):
     """
-    Get audit statistics. Only Admin can view.
+    Get audit statistics scoped to the caller's organization (or global for Super Admin).
     """
     if not auth.is_admin(current_user):
         raise HTTPException(
@@ -381,8 +433,14 @@ async def get_audit_stats(
             detail="Only administrators can view audit statistics",
         )
     
-    total_actions = db.query(models.AuditLog).count()
-    failed_actions = db.query(models.AuditLog).filter(
+    base_query = db.query(models.AuditLog)
+    if current_user.role != auth.ROLE_SUPER_ADMIN:
+        base_query = base_query.join(models.User, models.AuditLog.user_id == models.User.id).filter(
+            models.User.organization_id == current_user.organization_id
+        )
+
+    total_actions = base_query.count()
+    failed_actions = base_query.filter(
         models.AuditLog.status == "failure"
     ).count()
     

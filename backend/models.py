@@ -89,6 +89,7 @@ class Document(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=True, index=True)
     file_name = Column(String, nullable=False)
     file_path = Column(String, nullable=False, index=True)
     file_type = Column(String, nullable=False)
@@ -101,6 +102,7 @@ class Document(Base):
     # Composite indexes
     __table_args__ = (
         Index('ix_doc_owner_status', 'owner_id', 'embedding_status'),
+        Index('ix_doc_org_status', 'organization_id', 'embedding_status'),
     )
 
 class DocumentChunk(Base):
@@ -122,12 +124,15 @@ class AgentTask(Base):
     status = Column(String, default="pending", index=True)
     retries = Column(Integer, default=0)
     result = Column(Text, nullable=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=True, index=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, index=True)
     
     # Composite indexes
     __table_args__ = (
         Index('ix_task_status_created', 'status', 'created_at'),
+        Index('ix_task_org_created', 'organization_id', 'created_at'),
     )
 
 class Notification(Base):
@@ -185,6 +190,7 @@ class QueueTask(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
+    next_retry_at = Column(DateTime, nullable=True, index=True)
     timeout_seconds = Column(Integer, default=300)  # 5 minutes default
     
     # Results & error handling
@@ -200,6 +206,8 @@ class QueueTask(Base):
     webhook_url = Column(String, nullable=True)  # URL to POST progress/completion updates
     
     # Relationship context
+    organization_id = Column(Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=True, index=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     workflow_run_id = Column(Integer, ForeignKey("workflow_runs.id", ondelete="SET NULL"), nullable=True, index=True)
     document_id = Column(Integer, ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, index=True)
     
@@ -208,6 +216,7 @@ class QueueTask(Base):
         Index('ix_queue_status_created', 'status', 'created_at'),
         Index('ix_queue_status_retry', 'status', 'retry_count'),
         Index('ix_queue_workflow_run', 'workflow_run_id'),
+        Index('ix_queue_org_status', 'organization_id', 'status'),
     )
 
 

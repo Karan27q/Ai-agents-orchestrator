@@ -1,6 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, status, BackgroundTasks, Query
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, field_validator
 from typing import List, Optional
 import datetime
 import json
@@ -8,7 +8,8 @@ import json
 from database import get_db
 import models
 import auth
-from workflow_engine import start_workflow_run
+import iam
+import task_queue
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
 
@@ -18,7 +19,31 @@ class WorkflowCreate(BaseModel):
     workflow_json: str
     status: Optional[str] = "draft"
 
+    @field_validator("workflow_json")
+    @classmethod
+    def validate_workflow_json(cls, value: str) -> str:
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"workflow_json must be valid JSON: {exc}") from exc
+
+        if not isinstance(parsed, dict):
+            raise ValueError("workflow_json must be a JSON object.")
+
+        nodes = parsed.get("nodes", [])
+        edges = parsed.get("edges", [])
+        if not isinstance(nodes, list) or not isinstance(edges, list):
+            raise ValueError("workflow_json 'nodes' and 'edges' must be arrays.")
+        for node in nodes:
+            if not isinstance(node, dict) or not node.get("id"):
+                raise ValueError("Each node in workflow_json must be an object with an 'id'.")
+        for edge in edges:
+            if not isinstance(edge, dict) or not edge.get("source") or not edge.get("target"):
+                raise ValueError("Each edge in workflow_json must be an object with 'source' and 'target'.")
+        return value
+
 class WorkflowResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     name: str
     description: Optional[str]
@@ -28,10 +53,8 @@ class WorkflowResponse(BaseModel):
     created_at: datetime.datetime
     updated_at: datetime.datetime
 
-    class Config:
-        from_attributes = True
-
 class WorkflowRunResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     workflow_id: int
     status: str
@@ -40,14 +63,12 @@ class WorkflowRunResponse(BaseModel):
     logs: str
     results: Optional[str]
 
-    class Config:
-        from_attributes = True
-
 @router.post("", response_model=WorkflowResponse)
 def create_workflow(
+    request: Request,
     workflow_in: WorkflowCreate,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.require_developer)
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.WORKFLOW, iam.Action.CREATE))
 ):
     workflow = models.Workflow(
         name=workflow_in.name,
@@ -60,12 +81,13 @@ def create_workflow(
     db.add(workflow)
     db.commit()
     db.refresh(workflow)
+    iam.log_audit_sync(db, current_user, "workflow:create", "workflow", workflow.id, request=request)
     return workflow
 
 @router.get("", response_model=List[WorkflowResponse])
 def list_workflows(
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.WORKFLOW, iam.Action.READ)),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=500)
 ):
@@ -73,9 +95,6 @@ def list_workflows(
     query = db.query(models.Workflow).filter(
         models.Workflow.organization_id == current_user.organization_id
     )
-    
-    # Count total for header (optional, can be cached)
-    total = query.count()
     
     # Apply pagination
     workflows = query.order_by(models.Workflow.created_at.desc()).offset(skip).limit(limit).all()
@@ -86,29 +105,26 @@ def list_workflows(
 def get_workflow(
     workflow_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.get_current_user)
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.WORKFLOW, iam.Action.READ, "workflow_id"))
 ):
-    workflow = db.query(models.Workflow).filter(
-        models.Workflow.id == workflow_id,
-        models.Workflow.organization_id == current_user.organization_id
-    ).first()
+    workflow = db.query(models.Workflow).filter(models.Workflow.id == workflow_id).first()
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found.")
+    iam.ensure_org_access(current_user, workflow.organization_id)
     return workflow
 
 @router.put("/{workflow_id}", response_model=WorkflowResponse)
 def update_workflow(
+    request: Request,
     workflow_id: int,
     workflow_in: WorkflowCreate,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.require_developer)
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.WORKFLOW, iam.Action.UPDATE, "workflow_id"))
 ):
-    workflow = db.query(models.Workflow).filter(
-        models.Workflow.id == workflow_id,
-        models.Workflow.organization_id == current_user.organization_id
-    ).first()
+    workflow = db.query(models.Workflow).filter(models.Workflow.id == workflow_id).first()
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found.")
+    iam.ensure_org_access(current_user, workflow.organization_id)
         
     workflow.name = workflow_in.name
     workflow.description = workflow_in.description
@@ -118,37 +134,37 @@ def update_workflow(
     
     db.commit()
     db.refresh(workflow)
+    iam.log_audit_sync(db, current_user, "workflow:update", "workflow", workflow.id, request=request)
     return workflow
 
 @router.delete("/{workflow_id}")
 def delete_workflow(
+    request: Request,
     workflow_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.require_admin)
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.WORKFLOW, iam.Action.DELETE, "workflow_id"))
 ):
-    workflow = db.query(models.Workflow).filter(
-        models.Workflow.id == workflow_id,
-        models.Workflow.organization_id == current_user.organization_id
-    ).first()
+    workflow = db.query(models.Workflow).filter(models.Workflow.id == workflow_id).first()
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found.")
+    iam.ensure_org_access(current_user, workflow.organization_id)
         
     db.delete(workflow)
     db.commit()
+    iam.log_audit_sync(db, current_user, "workflow:delete", "workflow", workflow_id, request=request)
     return {"message": "Workflow deleted successfully."}
 
 @router.post("/{workflow_id}/run", response_model=WorkflowRunResponse)
 async def run_workflow(
+    request: Request,
     workflow_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.require_developer)
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.WORKFLOW, iam.Action.EXECUTE, "workflow_id"))
 ):
-    workflow = db.query(models.Workflow).filter(
-        models.Workflow.id == workflow_id,
-        models.Workflow.organization_id == current_user.organization_id
-    ).first()
+    workflow = db.query(models.Workflow).filter(models.Workflow.id == workflow_id).first()
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found.")
+    iam.ensure_org_access(current_user, workflow.organization_id)
         
     # Create workflow run
     run = models.WorkflowRun(
@@ -160,9 +176,16 @@ async def run_workflow(
     db.add(run)
     db.commit()
     db.refresh(run)
+    iam.log_audit_sync(db, current_user, "workflow:execute", "workflow", workflow.id, details={"run_id": run.id}, request=request)
     
-    # Start execution in the background using the workflow engine helper
-    start_workflow_run(run.id)
+    # Enqueue execution on the persistent task queue
+    await task_queue.enqueue_task(
+        "workflow_run",
+        {"workflow_run_id": run.id},
+        workflow_run_id=run.id,
+        organization_id=current_user.organization_id,
+        created_by=current_user.id,
+    )
     
     return run
 
@@ -170,19 +193,41 @@ async def run_workflow(
 def list_workflow_runs(
     workflow_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.get_current_user)
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.WORKFLOW, iam.Action.READ, "workflow_id"))
 ):
-    # Verify workflow ownership
-    workflow = db.query(models.Workflow).filter(
-        models.Workflow.id == workflow_id,
-        models.Workflow.organization_id == current_user.organization_id
-    ).first()
+    workflow = db.query(models.Workflow).filter(models.Workflow.id == workflow_id).first()
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found.")
+    iam.ensure_org_access(current_user, workflow.organization_id)
         
     return db.query(models.WorkflowRun).filter(
         models.WorkflowRun.workflow_id == workflow_id
     ).order_by(models.WorkflowRun.started_at.desc()).all()
+
+@router.get("/runs/recent")
+def list_recent_runs(
+    limit: int = Query(5, ge=1, le=50),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.WORKFLOW, iam.Action.READ)),
+):
+    """Fetch recent workflow runs across the caller's organization in one query."""
+    base_query = (
+        db.query(models.WorkflowRun)
+        .join(models.Workflow, models.WorkflowRun.workflow_id == models.Workflow.id)
+        .filter(models.Workflow.organization_id == current_user.organization_id)
+    )
+    total = base_query.count()
+    runs = (
+        base_query
+        .order_by(models.WorkflowRun.started_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return {
+        "total": total,
+        "runs": [WorkflowRunResponse.model_validate(r) for r in runs],
+    }
+
 
 @router.get("/runs/{run_id}", response_model=WorkflowRunResponse)
 def get_run_details(
@@ -194,8 +239,9 @@ def get_run_details(
     if not run:
         raise HTTPException(status_code=404, detail="Workflow run not found.")
         
-    # Verify organization access
-    if run.workflow.organization_id != current_user.organization_id:
-        raise HTTPException(status_code=403, detail="Not authorized to view this run.")
+    # Verify organization access and workflow read permission (including resource grants)
+    iam.ensure_org_access(current_user, run.workflow.organization_id)
+    if not iam.check_permission_sync(current_user, iam.ResourceType.WORKFLOW, iam.Action.READ, run.workflow_id, db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied: workflow:read")
         
     return run

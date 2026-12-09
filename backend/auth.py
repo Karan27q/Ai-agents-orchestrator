@@ -1,13 +1,14 @@
 import datetime
 import os
 import secrets
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Optional, List
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 import jwt
 import bcrypt
 from sqlalchemy.orm import Session
-from functools import lru_cache
 import threading
 import time
 
@@ -15,7 +16,14 @@ from database import get_db
 import models
 
 # Secret key for JWT signing
-SECRET_KEY = os.getenv("JWT_SECRET", "supersecretkeyforlocaldevelopmentonly")
+_DEFAULT_DEV_SECRET = "supersecretkeyforlocaldevelopmentonly"
+SECRET_KEY = os.getenv("JWT_SECRET", _DEFAULT_DEV_SECRET)
+if os.getenv("ENV", "development").lower() != "development" and (
+    not SECRET_KEY or SECRET_KEY == _DEFAULT_DEV_SECRET or len(SECRET_KEY) < 32
+):
+    raise RuntimeError(
+        "JWT_SECRET must be set to a strong secret (>=32 chars) outside development."
+    )
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24
 REFRESH_TOKEN_EXPIRE_DAYS = 14
@@ -51,21 +59,45 @@ def has_role_at_least(user: Optional[models.User], role: str) -> bool:
         return False
     return ROLE_HIERARCHY.get(user.role, -1) >= ROLE_HIERARCHY.get(role, 0)
 
-# User cache for fast lookups (thread-safe LRU cache)
-_user_cache = {}
+# User cache for fast lookups (thread-safe bounded LRU cache)
+_user_cache: "OrderedDict[str, tuple]" = OrderedDict()
 _cache_lock = threading.RLock()
 USER_CACHE_TTL = 300  # 5 minutes
+USER_CACHE_MAX_ENTRIES = int(os.getenv("USER_CACHE_MAX_ENTRIES", "2000"))
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/v1/auth/login")
 
+@dataclass(frozen=True)
+class CachedUser:
+    """Thread-safe, session-independent snapshot of an authenticated user."""
+    id: int
+    email: str
+    role: str
+    organization_id: int
+    email_verified: bool = False
+    mfa_enabled: bool = False
+
+    @classmethod
+    def from_orm_user(cls, user: models.User) -> "CachedUser":
+        return cls(
+            id=user.id,
+            email=user.email,
+            role=user.role,
+            organization_id=user.organization_id,
+            email_verified=bool(user.email_verified),
+            mfa_enabled=bool(user.mfa_enabled),
+        )
+
+
 class UserCache:
     @staticmethod
-    def get_user(email: str, db: Session = None):
-        """Get user from cache, fallback to database."""
+    def get_user(email: str, db: Session = None) -> Optional[CachedUser]:
+        """Get immutable user snapshot from cache, fallback to database."""
         with _cache_lock:
             if email in _user_cache:
                 user, timestamp = _user_cache[email]
                 if time.time() - timestamp < USER_CACHE_TTL:
+                    _user_cache.move_to_end(email)
                     return user
                 else:
                     del _user_cache[email]
@@ -74,9 +106,13 @@ class UserCache:
         if db:
             user = db.query(models.User).filter(models.User.email == email).first()
             if user:
+                snapshot = CachedUser.from_orm_user(user)
                 with _cache_lock:
-                    _user_cache[email] = (user, time.time())
-            return user
+                    _user_cache[email] = (snapshot, time.time())
+                    _user_cache.move_to_end(email)
+                    while len(_user_cache) > USER_CACHE_MAX_ENTRIES:
+                        _user_cache.popitem(last=False)
+                return snapshot
         return None
     
     @staticmethod
@@ -85,6 +121,12 @@ class UserCache:
         with _cache_lock:
             if email in _user_cache:
                 del _user_cache[email]
+
+    @staticmethod
+    def clear():
+        """Clear the entire user cache (useful in tests)."""
+        with _cache_lock:
+            _user_cache.clear()
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     try:
@@ -103,7 +145,7 @@ def create_access_token(data: dict, expires_delta: Optional[datetime.timedelta] 
         expire = datetime.datetime.utcnow() + expires_delta
     else:
         expire = datetime.datetime.utcnow() + datetime.timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
+    to_encode.update({"exp": expire, "type": "access"})
     to_encode.update({"sub": data.get("sub")})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
@@ -170,6 +212,8 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     )
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("type") not in (None, "access"):
+            raise credentials_exception
         email: str = payload.get("sub")
         if email is None:
             raise credentials_exception

@@ -19,29 +19,94 @@ if ('serviceWorker' in navigator) {
     .catch(() => {});
 }
 
+let refreshInFlight = null;
+
 function App() {
   const [token, setToken] = useState(localStorage.getItem('token') || '');
   const [user, setUser] = useState(null);
   const [currentView, setCurrentView] = useState('dashboard');
   const [notifications, setNotifications] = useState([]);
+  const [syncStatus, setSyncStatus] = useState('offline');
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedRunId, setSelectedRunId] = useState(null);
   const [loading, setLoading] = useState(!!token);
 
-  // Configure global authorization headers
-  const apiFetch = async (endpoint, options = {}) => {
+  const handleAuthSuccess = (accessToken, refreshToken) => {
+    localStorage.setItem('token', accessToken);
+    if (refreshToken) {
+      localStorage.setItem('refresh_token', refreshToken);
+    }
+    setToken(accessToken);
+  };
+
+  const handleLogout = () => {
+    const refreshToken = localStorage.getItem('refresh_token');
+    localStorage.removeItem('token');
+    localStorage.removeItem('refresh_token');
+    setToken('');
+    setUser(null);
+    if (refreshToken) {
+      fetch(`${API_URL}/auth/logout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      }).catch(() => {});
+    }
+  };
+
+  const refreshAccessToken = async () => {
+    const refreshToken = localStorage.getItem('refresh_token');
+    if (!refreshToken) return null;
+
+    if (!refreshInFlight) {
+      refreshInFlight = fetch(`${API_URL}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      })
+        .then(async (res) => {
+          if (!res.ok) return null;
+          const data = await res.json();
+          if (data.access_token) {
+            localStorage.setItem('token', data.access_token);
+            if (data.refresh_token) {
+              localStorage.setItem('refresh_token', data.refresh_token);
+            }
+            setToken(data.access_token);
+            return data.access_token;
+          }
+          return null;
+        })
+        .catch(() => null)
+        .finally(() => {
+          refreshInFlight = null;
+        });
+    }
+    return refreshInFlight;
+  };
+
+  // Configure global authorization headers with automatic refresh-token rotation
+  const apiFetch = async (endpoint, options = {}, _retried = false) => {
+    const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
     const headers = {
-      'Content-Type': 'application/json',
+      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
       ...options.headers,
     };
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
+    const activeToken = localStorage.getItem('token') || token;
+    if (activeToken) {
+      headers['Authorization'] = `Bearer ${activeToken}`;
     }
     const response = await fetch(`${API_URL}${endpoint}`, {
       ...options,
       headers,
     });
     if (response.status === 401) {
-      // Auto-logout on unauthorized
+      if (!_retried && endpoint !== '/auth/refresh') {
+        const refreshed = await refreshAccessToken();
+        if (refreshed) {
+          return apiFetch(endpoint, options, true);
+        }
+      }
       handleLogout();
       throw new Error('Unauthorized');
     }
@@ -81,12 +146,6 @@ function App() {
     }
   }, [token]);
 
-  const handleLogout = () => {
-    setToken('');
-    setUser(null);
-    localStorage.removeItem('token');
-  };
-
   const fetchNotifications = async () => {
     try {
       const data = await apiFetch('/notifications');
@@ -110,11 +169,87 @@ function App() {
     }
   };
 
-  // Poll notifications every 10 seconds for live updates
+  // Real-time WebSocket notifications with fallback polling when disconnected
   useEffect(() => {
-    if (!token) return;
-    const interval = setInterval(fetchNotifications, 10000);
-    return () => clearInterval(interval);
+    if (!token) {
+      setSyncStatus('offline');
+      return;
+    }
+
+    let ws = null;
+    let closedByUser = false;
+    let reconnectTimer = null;
+    let pingTimer = null;
+
+    const buildWsUrl = () => {
+      if (API_URL.startsWith('http://') || API_URL.startsWith('https://')) {
+        return API_URL.replace(/^http/, 'ws') + '/ws/notifications';
+      }
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${window.location.host}${API_URL}/ws/notifications`;
+    };
+
+    const connectWs = () => {
+      setSyncStatus('connecting');
+      try {
+        ws = new WebSocket(buildWsUrl());
+      } catch {
+        setSyncStatus('offline');
+        return;
+      }
+
+      ws.onopen = () => {
+        const activeToken = localStorage.getItem('token') || token;
+        ws.send(JSON.stringify({ type: 'auth', token: activeToken }));
+        pingTimer = setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send('ping');
+          }
+        }, 30000);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'connected') {
+            setSyncStatus('online');
+          } else if (msg.type === 'notification' && msg.notification) {
+            setNotifications((prev) => {
+              if (prev.some((n) => n.id === msg.notification.id)) return prev;
+              return [msg.notification, ...prev];
+            });
+          }
+        } catch {
+          // Ignore non-JSON keepalive messages
+        }
+      };
+
+      ws.onerror = () => {
+        setSyncStatus('offline');
+      };
+
+      ws.onclose = () => {
+        setSyncStatus('offline');
+        if (pingTimer) clearInterval(pingTimer);
+        if (!closedByUser) {
+          reconnectTimer = setTimeout(connectWs, 5000);
+        }
+      };
+    };
+
+    connectWs();
+    // Low-frequency fallback sync for worker-thread notifications
+    const pollInterval = setInterval(fetchNotifications, 30000);
+
+    return () => {
+      closedByUser = true;
+      clearInterval(pollInterval);
+      if (pingTimer) clearInterval(pingTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws && ws.readyState <= WebSocket.OPEN) {
+        ws.close();
+      }
+    };
   }, [token]);
 
   if (loading) {
@@ -128,23 +263,28 @@ function App() {
   }
 
   if (!token) {
-    return <AuthView setToken={setToken} />;
+    return <AuthView onAuthSuccess={handleAuthSuccess} setToken={setToken} />;
   }
+
+  const handleViewRun = (runId) => {
+    setSelectedRunId(runId);
+    setCurrentView('workflows');
+  };
 
   const renderActiveView = () => {
     switch (currentView) {
       case 'dashboard':
-        return <HomeView apiFetch={apiFetch} user={user} setCurrentView={setCurrentView} />;
+        return <HomeView apiFetch={apiFetch} user={user} setCurrentView={setCurrentView} onViewRun={handleViewRun} />;
       case 'workflows':
-        return <WorkflowsView apiFetch={apiFetch} user={user} />;
+        return <WorkflowsView apiFetch={apiFetch} user={user} initialRunId={selectedRunId} onClearInitialRun={() => setSelectedRunId(null)} />;
       case 'research':
-        return <ResearchView apiFetch={apiFetch} user={user} />;
+        return <ResearchView apiFetch={apiFetch} refreshAccessToken={refreshAccessToken} handleLogout={handleLogout} user={user} />;
       case 'files':
         return <FilesView apiFetch={apiFetch} user={user} />;
       case 'search':
         return <SearchView apiFetch={apiFetch} query={searchQuery} />;
       default:
-        return <HomeView apiFetch={apiFetch} user={user} setCurrentView={setCurrentView} />;
+        return <HomeView apiFetch={apiFetch} user={user} setCurrentView={setCurrentView} onViewRun={handleViewRun} />;
     }
   };
 
@@ -159,6 +299,7 @@ function App() {
           user={user} 
           notifications={notifications} 
           markNotificationsRead={markNotificationsRead}
+          syncStatus={syncStatus}
           searchQuery={searchQuery}
           setSearchQuery={setSearchQuery}
           setCurrentView={setCurrentView}
