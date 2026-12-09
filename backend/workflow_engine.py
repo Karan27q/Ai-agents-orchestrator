@@ -15,8 +15,8 @@ import gemini_client
 from database import get_db_context
 
 import models
-import llm_cache
 import error_handler
+import llm_fallback
 import url_safety
 
 # Per-event-loop HTTP client pool for connection reuse (safe across loops/tests)
@@ -394,67 +394,41 @@ class WorkflowExecutionEngine:
             
             self.log(f"Executing LLM prompt: {resolved_prompt[:100]}...")
             
-            gemini_key = os.getenv("GEMINI_API_KEY")
-            if not gemini_key:
-                self.log("[INFO] Gemini not configured, using mock response")
+            gemini_key = os.getenv("GEMINI_API_KEY") or None
+            if not gemini_key and not llm_fallback.is_backup_configured():
+                self.log("[INFO] No LLM provider configured, using mock response")
                 await asyncio.sleep(1.5)
                 return {"text": f"[Mock LLM Response]: {resolved_prompt}"}
 
-            models_to_try = error_handler.get_available_gemini_models()
-            if not models_to_try:
-                raise PermanentWorkflowError("No Gemini models configured.")
-
-            # Try models in priority order
-            last_error = None
-            last_category = None
-            for model_name in models_to_try:
-                try:
-                    # Check cache first
-                    cached = llm_cache.get(model_name, "", resolved_prompt)
-                    if cached is not None:
-                        self.log(f"[CACHE HIT] Using cached response for {model_name}")
-                        return {"text": cached}
-                    
-                    self.log(f"[LLM] Trying model: {model_name}")
-                    loop = asyncio.get_running_loop()
-                    text = await loop.run_in_executor(
-                        None,
-                        partial(
-                            gemini_client.generate_content,
-                            resolved_prompt,
-                            model=model_name,
-                            api_key=gemini_key,
-                        ),
-                    )
-
-                    # Success - cache and return
-                    llm_cache.set(model_name, "", resolved_prompt, text)
-                    self.log(f"[SUCCESS] LLM response from {model_name} ({len(text)} chars)")
-                    return {"text": text}
-                
-                except Exception as e:
-                    last_error = e
-                    category, description = error_handler.categorize_gemini_error(e)
-                    last_category = category
-                    self.log(f"[{category.value.upper()}] {model_name}: {description}")
-                    
-                    # Stop immediately only on auth or non-model permanent errors;
-                    # fall back to the next model for unavailable/rate-limit/timeout/transient.
-                    if category in (
-                        error_handler.ErrorCategory.AUTH_ERROR,
-                        error_handler.ErrorCategory.PERMANENT,
-                    ):
-                        break
-                    continue
-            
-            # All models failed - log structured error and fail the node
-            if last_error:
+            try:
+                loop = asyncio.get_running_loop()
+                text, provider_used, _ = await loop.run_in_executor(
+                    None,
+                    partial(
+                        llm_fallback.generate_with_fallback,
+                        resolved_prompt,
+                        gemini_api_key=gemini_key,
+                        log_fn=self.log,
+                    ),
+                )
+                return {"text": text, "provider": provider_used}
+            except Exception as last_error:
+                last_category = getattr(
+                    last_error,
+                    "last_error_category",
+                    error_handler.categorize_gemini_error(last_error)[0],
+                )
+                attempted = getattr(
+                    last_error,
+                    "attempted_models",
+                    error_handler.get_available_gemini_models(),
+                )
                 error_obj = error_handler.WorkflowError(
-                    message="All LLM models failed",
-                    category=last_category or error_handler.categorize_gemini_error(last_error)[0],
+                    message="All LLM providers/models failed",
+                    category=last_category,
                     original_error=last_error,
                     context={
-                        "attempted_models": models_to_try,
+                        "attempted_models": attempted,
                         "prompt_length": len(resolved_prompt),
                     }
                 )
@@ -465,7 +439,6 @@ class WorkflowExecutionEngine:
                 ):
                     raise PermanentWorkflowError(f"LLM node failed: {error_obj.original_error}")
                 raise RuntimeError(f"LLM node failed: {error_obj.original_error}")
-            raise PermanentWorkflowError("LLM node failed without error details.")
             
                 
         elif node_type == "delay":

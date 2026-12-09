@@ -1,4 +1,5 @@
 import os
+import socket
 from urllib.parse import parse_qs, urlparse
 from sqlalchemy import create_engine, event, pool, text
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -17,29 +18,60 @@ if not DATABASE_URL:
     DATABASE_URL = f"sqlite:///{_default_sqlite_path}"
 
 
-def _postgres_connect_args(db_url: str) -> dict:
-    """Configure SSL for hosted Postgres (Render external / Supabase) without breaking local/internal DBs."""
-    explicit_ssl = os.getenv("DB_SSLMODE", "").strip()
-    if explicit_ssl:
-        return {"sslmode": explicit_ssl}
+def _resolve_ipv4_hostaddr(host: str, port: int) -> str | None:
+    """Return an IPv4 address for host when available; warn clearly if host is IPv6-only."""
+    try:
+        ipv4_info = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if ipv4_info:
+            return ipv4_info[0][4][0]
+    except socket.gaierror:
+        try:
+            ipv6_info = socket.getaddrinfo(host, port, socket.AF_INET6, socket.SOCK_STREAM)
+            if ipv6_info:
+                print(
+                    f"[DB] ERROR: PostgreSQL host '{host}' has only IPv6 addresses (no IPv4 A record). "
+                    "Render containers lack outbound IPv6 routing. For Supabase, switch DATABASE_URL "
+                    "from the Direct connection (db.<ref>.supabase.co) to the Session Pooler URL "
+                    "(aws-0-<region>.pooler.supabase.com:5432)."
+                )
+        except socket.gaierror:
+            pass
+    return None
 
+
+def _postgres_connect_args(db_url: str) -> dict:
+    """Configure SSL and prefer IPv4 for hosted Postgres (Render / Supabase)."""
+    args: dict = {}
     parsed = urlparse(db_url)
     query_params = parse_qs(parsed.query)
-    if "sslmode" in query_params:
-        return {}
-
     host = (parsed.hostname or "").lower()
-    if not host or host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".internal"):
-        return {}
+    port = parsed.port or 5432
 
+    explicit_ssl = os.getenv("DB_SSLMODE", "").strip()
+    if explicit_ssl:
+        args["sslmode"] = explicit_ssl
+    elif "sslmode" not in query_params:
+        if host and host not in {"localhost", "127.0.0.1", "::1"} and not host.endswith(".internal"):
+            if (
+                host.endswith(".render.com")
+                or host.endswith(".supabase.co")
+                or host.endswith(".supabase.com")
+                or (os.getenv("ENV", "development").lower() != "development" and "." in host)
+            ):
+                args["sslmode"] = "require"
+
+    # Prefer IPv4 hostaddr on dual-stack hosts so platforms without IPv6 routing (e.g. Render)
+    # do not attempt IPv6 first.
     if (
-        host.endswith(".render.com")
-        or host.endswith(".supabase.co")
-        or host.endswith(".supabase.com")
-        or (os.getenv("ENV", "development").lower() != "development" and "." in host)
+        host
+        and "hostaddr" not in query_params
+        and os.getenv("DB_PREFER_IPV4", "true").strip().lower() in {"1", "true", "yes"}
     ):
-        return {"sslmode": "require"}
-    return {}
+        ipv4 = _resolve_ipv4_hostaddr(host, port)
+        if ipv4:
+            args["hostaddr"] = ipv4
+
+    return args
 
 
 # Connection pooling configuration - CRITICAL for throughput
@@ -81,6 +113,26 @@ engine = create_engine(
     echo=False,
     query_cache_size=500,
 )
+
+# Supabase installs pgvector into the `extensions` schema by default; ensure
+# every pooled Postgres connection includes `extensions` in search_path so
+# `VECTOR(768)` and pgvector operators resolve cleanly.
+if DATABASE_URL.startswith("postgresql"):
+    @event.listens_for(engine, "connect")
+    def set_postgres_search_path(dbapi_connection, connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("SET search_path TO public, extensions")
+            if not getattr(dbapi_connection, "autocommit", False):
+                dbapi_connection.commit()
+        except Exception:
+            try:
+                if not getattr(dbapi_connection, "autocommit", False):
+                    dbapi_connection.rollback()
+            except Exception:
+                pass
+        finally:
+            cursor.close()
 
 # Configure SQLite specific settings: WAL mode and aggressive caching
 if DATABASE_URL.startswith("sqlite"):

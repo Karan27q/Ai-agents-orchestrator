@@ -6,7 +6,7 @@ import weakref
 from typing import AsyncGenerator, Callable, List, Dict, Any, Optional
 
 import gemini_client
-import llm_cache
+import llm_fallback
 
 LLM_CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "3"))
 _loop_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
@@ -25,16 +25,12 @@ def _get_llm_semaphore() -> asyncio.Semaphore:
 
 
 class ResearchAgentOrchestrator:
-    def __init__(self, model_name: str = gemini_client.DEFAULT_MODEL):
+    def __init__(self, model_name: Optional[str] = None):
         self.model_name = model_name
-        self.api_available = gemini_client.is_configured()
+        self.api_available = llm_fallback.any_provider_configured()
 
     async def _call_llm(self, prompt: str, system_instruction: str = "") -> str:
-        cached = llm_cache.get(self.model_name, system_instruction, prompt)
-        if cached is not None:
-            return cached
-
-        if not self.api_available:
+        if not llm_fallback.any_provider_configured():
             await asyncio.sleep(0.3)
             if "Planner" in system_instruction:
                 result = json.dumps({
@@ -54,27 +50,20 @@ class ResearchAgentOrchestrator:
 
         async with _get_llm_semaphore():
             loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(
+            text, _, _ = await loop.run_in_executor(
                 None,
-                lambda: gemini_client.generate_content(
+                lambda: llm_fallback.generate_with_fallback(
                     prompt,
-                    model=self.model_name,
                     system_instruction=system_instruction,
+                    preferred_model=self.model_name,
                 ),
             )
-            llm_cache.set(self.model_name, system_instruction, prompt, result)
-            return result
+            return text
 
     async def _stream_llm(
         self, prompt: str, system_instruction: str = ""
     ) -> AsyncGenerator[str, None]:
-        cached = llm_cache.get(self.model_name, system_instruction, prompt)
-        if cached is not None:
-            for i in range(0, len(cached), 64):
-                yield cached[i : i + 64]
-            return
-
-        if not self.api_available:
+        if not llm_fallback.any_provider_configured():
             mock = "## Final Research Report\n\n(Mock streamed report content.)"
             for i in range(0, len(mock), 64):
                 yield mock[i : i + 64]
@@ -86,27 +75,19 @@ class ResearchAgentOrchestrator:
         stop_event = threading.Event()
 
         def producer():
-            parts: List[str] = []
-            errored = False
             try:
-                for chunk in gemini_client.generate_content_stream(
+                for chunk in llm_fallback.stream_with_fallback(
                     prompt,
-                    model=self.model_name,
                     system_instruction=system_instruction,
+                    preferred_model=self.model_name,
                 ):
                     if stop_event.is_set():
                         break
                     if chunk:
-                        parts.append(chunk)
                         loop.call_soon_threadsafe(queue.put_nowait, ("chunk", chunk))
             except Exception as e:
-                errored = True
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", e))
             finally:
-                if not errored and not stop_event.is_set():
-                    full = "".join(parts)
-                    if full:
-                        llm_cache.set(self.model_name, system_instruction, prompt, full)
                 loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
 
         async with _get_llm_semaphore():

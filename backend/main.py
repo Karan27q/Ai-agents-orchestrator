@@ -32,10 +32,23 @@ from database import engine, Base, ensure_schema_columns
 from rate_limiter import limiter
 from task_queue import start_queue_workers, stop_queue_workers
 from routes import auth, workflows, agents, files, search, notifications, ws, observability, tasks, iam
+from sqlalchemy import text
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Ensure pgvector extension exists on Postgres deployments before creating Vector columns
+    if engine.dialect.name == "postgresql":
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        except Exception as exc:
+            print(
+                f"[DB] Warning: could not ensure pgvector extension ({exc}). "
+                "If startup fails with 'type \"vector\" does not exist', run "
+                "'CREATE EXTENSION IF NOT EXISTS vector;' in your database SQL editor."
+            )
+
     # Ensure database tables and additive columns exist at startup rather than at import time
     Base.metadata.create_all(bind=engine)
     ensure_schema_columns()

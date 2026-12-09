@@ -21,6 +21,7 @@ def test_postgres_ssl_helper(monkeypatch):
 
     monkeypatch.delenv("DB_SSLMODE", raising=False)
     monkeypatch.setenv("ENV", "production")
+    monkeypatch.setattr(database, "_resolve_ipv4_hostaddr", lambda host, port: None)
 
     assert database._postgres_connect_args(
         "postgresql://user:pass@dpg-123-a.oregon-postgres.render.com/app"
@@ -35,6 +36,12 @@ def test_postgres_ssl_helper(monkeypatch):
     assert database._postgres_connect_args(
         "postgresql://user:pass@dpg-123-a.oregon-postgres.render.com/app?sslmode=disable"
     ) == {}
+
+    # When an IPv4 address is resolved, hostaddr is attached to prefer IPv4
+    monkeypatch.setattr(database, "_resolve_ipv4_hostaddr", lambda host, port: "54.1.2.3")
+    assert database._postgres_connect_args(
+        "postgresql://user:pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
+    ) == {"sslmode": "require", "hostaddr": "54.1.2.3"}
 
 
 def test_expired_resource_permission_falls_back_to_role(client):
@@ -136,10 +143,19 @@ def test_permanent_workflow_failure_skips_queue_retries(client):
         db.refresh(run)
         run_id = run.id
 
+        # Create already-claimed ("running") task so background TestClient workers don't race _execute_task
+        qt = models.QueueTask(
+            task_type="workflow_run",
+            payload=json.dumps({"workflow_run_id": run_id}),
+            status="running",
+            workflow_run_id=run_id,
+        )
+        db.add(qt)
+        db.commit()
+        db.refresh(qt)
+        task_id = qt.id
+
     queue = task_queue.PersistentTaskQueue()
-    task_id = asyncio.run(
-        queue.enqueue_task("workflow_run", {"workflow_run_id": run_id}, workflow_run_id=run_id)
-    )
     asyncio.run(queue._execute_task(task_id, 30, queue._handle_workflow_run, {"workflow_run_id": run_id}))
 
     with database.SessionLocal() as db:
