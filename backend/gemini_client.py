@@ -32,6 +32,15 @@ DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
 EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-2")
 # Output dimensionality. 768 keeps the existing DB schema (Vector(768)).
 EMBED_DIM = int(os.getenv("GEMINI_EMBED_DIM", "768"))
+
+
+def get_available_embed_models() -> List[str]:
+    """Return Gemini embedding models to try in priority order."""
+    raw = os.getenv("GEMINI_EMBED_MODELS", "").strip()
+    if raw:
+        return list(dict.fromkeys(m.strip() for m in raw.split(",") if m.strip()))
+    current_default = os.getenv("GEMINI_EMBED_MODEL", EMBED_MODEL).strip() or EMBED_MODEL
+    return list(dict.fromkeys([current_default, "gemini-embedding-001", "text-embedding-004"]))
 DEFAULT_TIMEOUT = float(os.getenv("GEMINI_TIMEOUT", "120"))
 EMBED_BATCH_SIZE = int(os.getenv("GEMINI_EMBED_BATCH_SIZE", "100"))
 
@@ -257,7 +266,7 @@ def embed_texts(
                 item["outputDimensionality"] = dims
             else:
                 item["taskType"] = task_type.upper()
-                if model_path.startswith("gemini-embedding"):
+                if model_path.startswith("gemini-embedding") or dims != 768:
                     item["outputDimensionality"] = dims
             requests.append(item)
 

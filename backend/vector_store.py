@@ -59,10 +59,23 @@ def get_embeddings_batch(
             return [_mock_embedding(t) for t in texts]
         raise RuntimeError("GEMINI_API_KEY is not configured and mock embeddings are disabled.")
 
-    vectors = gemini_client.embed_texts(
-        texts, task_type=task_type, dimensions=EMBED_DIM
-    )
-    return [np.array(v, dtype=np.float32) for v in vectors]
+    last_error: Optional[Exception] = None
+    for model_name in gemini_client.get_available_embed_models():
+        try:
+            vectors = gemini_client.embed_texts(
+                texts, model=model_name, task_type=task_type, dimensions=EMBED_DIM
+            )
+            return [np.array(v, dtype=np.float32) for v in vectors]
+        except Exception as exc:
+            last_error = exc
+            status_code = getattr(exc, "status_code", None)
+            err_lower = str(exc).lower()
+            if status_code == 404 or "not found" in err_lower or "not supported" in err_lower:
+                continue
+            raise
+
+    assert last_error is not None
+    raise last_error
 
 
 def reset_faiss_index():

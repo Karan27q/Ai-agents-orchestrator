@@ -94,6 +94,7 @@ class Document(Base):
     file_path = Column(String, nullable=False, index=True)
     file_type = Column(String, nullable=False)
     embedding_status = Column(String, default="pending", index=True)
+    error_message = Column(Text, nullable=True)
     content = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 

@@ -30,6 +30,7 @@ class DocumentResponse(BaseModel):
     file_name: str
     file_type: str
     embedding_status: str
+    error_message: str | None = None
     created_at: datetime.datetime
 
 _TEXT_EXTENSIONS = {".txt", ".md", ".json", ".csv", ".log", ".yaml", ".yml", ".xml"}
@@ -80,15 +81,19 @@ def process_file_in_background(db_session_factory, document_id: int, file_path: 
             return
             
         doc.embedding_status = "processing"
+        doc.error_message = None
         db.commit()
 
-        # 1. Text extraction (permanent errors skip retries)
-        try:
-            text = extract_text_from_file(file_path)
-        except (ValueError, RuntimeError) as exc:
-            raise task_queue.NonRetryableTaskError(str(exc)) from exc
-        doc.content = text
-        db.commit()
+        # 1. Text extraction (reuse stored text on retry if disk file is gone)
+        if not os.path.exists(file_path) and doc.content and doc.content.strip():
+            text = doc.content
+        else:
+            try:
+                text = extract_text_from_file(file_path)
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise task_queue.NonRetryableTaskError(str(exc)) from exc
+            doc.content = text
+            db.commit()
 
         # 2. Chunking (Simple character-based chunking with overlap)
         chunk_size = 1000
@@ -142,6 +147,7 @@ def process_file_in_background(db_session_factory, document_id: int, file_path: 
         doc = db.query(models.Document).filter(models.Document.id == document_id).first()
         if doc:
             doc.embedding_status = "failed"
+            doc.error_message = str(e)[:500]
             db.commit()
             try:
                 from routes.notifications import create_notification_sync
@@ -243,6 +249,40 @@ def get_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
     iam.ensure_org_access(current_user, doc.organization_id)
+    return doc
+
+
+@router.post("/{document_id}/retry", response_model=DocumentResponse)
+async def retry_document(
+    request: Request,
+    document_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.DOCUMENT, iam.Action.CREATE, "document_id")),
+):
+    doc = db.query(models.Document).filter(models.Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    iam.ensure_org_access(current_user, doc.organization_id)
+
+    if not os.path.exists(doc.file_path) and not (doc.content and doc.content.strip()):
+        raise HTTPException(
+            status_code=400,
+            detail="Original uploaded file is no longer on disk; please re-upload the document.",
+        )
+
+    doc.embedding_status = "pending"
+    doc.error_message = None
+    db.commit()
+    db.refresh(doc)
+
+    await task_queue.enqueue_task(
+        "document_embed",
+        {"document_id": doc.id, "file_path": doc.file_path},
+        document_id=doc.id,
+        organization_id=doc.organization_id,
+        created_by=current_user.id,
+    )
+    iam.log_audit_sync(db, current_user, "document:retry", "document", doc.id, request=request)
     return doc
 
 

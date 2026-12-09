@@ -15,6 +15,15 @@ export function FilesView({ apiFetch, user }) {
   const [selectedFileForRAG, setSelectedFileForRAG] = useState(null);
   const canDelete = ['Super Admin', 'Org Admin'].includes(user?.role);
 
+  const handleRetryFile = async (doc) => {
+    try {
+      await apiFetch(`/files/${doc.id}/retry`, { method: 'POST' });
+      loadFiles();
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
   const handleDeleteFile = async (doc) => {
     if (!confirm(`Delete "${doc.file_name}" and its vector index?`)) return;
     try {
@@ -183,7 +192,9 @@ export function FilesView({ apiFetch, user }) {
                             <span className="truncate max-w-[200px]">{file.file_name}</span>
                           </td>
                           <td className="py-3.5 px-4">
-                            <span className={`px-2 py-0.5 rounded-full font-bold text-[9px] uppercase border ${
+                            <span
+                              title={file.error_message || undefined}
+                              className={`px-2 py-0.5 rounded-full font-bold text-[9px] uppercase border ${
                               file.embedding_status === 'completed' ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' :
                               file.embedding_status === 'processing' ? 'bg-indigo-500/10 border-indigo-500/20 text-indigo-400 animate-pulse' :
                               file.embedding_status === 'failed' ? 'bg-red-500/10 border-red-500/20 text-red-400' :
@@ -191,6 +202,11 @@ export function FilesView({ apiFetch, user }) {
                             }`}>
                               {file.embedding_status}
                             </span>
+                            {file.embedding_status === 'failed' && file.error_message && (
+                              <p className="text-[10px] text-red-400/90 mt-1 max-w-[220px] break-words">
+                                {file.error_message}
+                              </p>
+                            )}
                           </td>
                           <td className="py-3.5 px-4 text-zinc-500">
                             {parseUtcDate(file.created_at).toLocaleDateString()}
@@ -211,6 +227,15 @@ export function FilesView({ apiFetch, user }) {
                                   }`}
                                 >
                                   {selectedFileForRAG?.id === file.id ? 'Selected' : 'Filter Search'}
+                                </button>
+                              )}
+                              {file.embedding_status === 'failed' && (
+                                <button
+                                  onClick={() => handleRetryFile(file)}
+                                  className="px-2 py-1 rounded text-[10px] font-bold bg-zinc-900 text-amber-400 hover:text-amber-300 border border-zinc-800"
+                                  title="Retry indexing"
+                                >
+                                  Retry
                                 </button>
                               )}
                               {canDelete && (

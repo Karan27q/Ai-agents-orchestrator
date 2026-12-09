@@ -183,6 +183,8 @@ if DATABASE_URL.startswith("sqlite"):
                 if not _sqlite_column_exists(conn, "agent_tasks", "created_by"):
                     conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN created_by INTEGER REFERENCES users(id) ON DELETE SET NULL"))
             if conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='documents' LIMIT 1")).fetchone():
+                if not _sqlite_column_exists(conn, "documents", "error_message"):
+                    conn.execute(text("ALTER TABLE documents ADD COLUMN error_message TEXT"))
                 if not _sqlite_column_exists(conn, "documents", "organization_id"):
                     conn.execute(text("ALTER TABLE documents ADD COLUMN organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE"))
                     conn.execute(text(
@@ -223,6 +225,7 @@ def ensure_schema_columns():
             conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE"))
             conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN DEFAULT FALSE"))
         if conn.execute(text("SELECT to_regclass('public.documents')")).scalar():
+            conn.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS error_message TEXT"))
             conn.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE"))
             conn.execute(text(
                 "UPDATE documents SET organization_id = users.organization_id "

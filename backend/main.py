@@ -51,6 +51,10 @@ def _postgres_schema_ready() -> bool:
                     "  SELECT 1 FROM information_schema.columns "
                     "  WHERE table_schema = 'public' AND table_name = 'queue_tasks' "
                     "  AND column_name = 'next_retry_at'"
+                    ") AND EXISTS ("
+                    "  SELECT 1 FROM information_schema.columns "
+                    "  WHERE table_schema = 'public' AND table_name = 'documents' "
+                    "  AND column_name = 'error_message'"
                     ")"
                 ),
                 {"names": expected_tables, "expected_count": len(expected_tables)},

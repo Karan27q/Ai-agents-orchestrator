@@ -265,3 +265,71 @@ def test_upload_cleans_up_when_enqueue_fails(client, monkeypatch, tmp_path):
 
     with database.SessionLocal() as db:
         assert db.query(models.Document).count() == 0
+
+
+def test_embedding_model_fallback_on_404(monkeypatch):
+    import gemini_client
+    import vector_store
+
+    monkeypatch.setattr(gemini_client, "is_configured", lambda: True)
+    monkeypatch.setenv("GEMINI_EMBED_MODELS", "gemini-embedding-2,text-embedding-004")
+
+    attempted = []
+
+    def fake_embed(texts, model=None, **kwargs):
+        attempted.append(model)
+        if model == "gemini-embedding-2":
+            raise gemini_client.GeminiError("Gemini API error 404: models/gemini-embedding-2 is not found", status_code=404)
+        return [[0.1] * gemini_client.EMBED_DIM for _ in texts]
+
+    monkeypatch.setattr(gemini_client, "embed_texts", fake_embed)
+    vecs = vector_store.get_embeddings_batch(["hello world"])
+    assert len(vecs) == 1
+    assert attempted == ["gemini-embedding-2", "text-embedding-004"]
+
+
+def test_document_failure_records_error_message_and_retry_reuses_content(client, tmp_path):
+    import database
+    import models
+    from routes.files import process_file_in_background
+
+    _, tok = _register_and_login(client, "retry_doc@example.com", "StrongPass123!", "Org Retry")
+    headers = {"Authorization": f"Bearer {tok['access_token']}"}
+
+    bad_pdf = tmp_path / "empty.pdf"
+    bad_pdf.write_bytes(b"not-a-valid-pdf")
+
+    with database.SessionLocal() as db:
+        doc = models.Document(
+            owner_id=1,
+            organization_id=tok["organization_id"],
+            file_name="empty.pdf",
+            file_path=str(bad_pdf),
+            file_type="application/pdf",
+            embedding_status="pending",
+        )
+        db.add(doc)
+        db.commit()
+        db.refresh(doc)
+        doc_id = doc.id
+
+    with pytest.raises(Exception):
+        process_file_in_background(database.SessionLocal, doc_id, str(bad_pdf))
+
+    fetched = client.get(f"/api/v1/files/{doc_id}", headers=headers)
+    assert fetched.status_code == 200
+    assert fetched.json()["embedding_status"] == "failed"
+    assert fetched.json()["error_message"]
+
+    # Simulate content extracted earlier while disk file disappeared (ephemeral container restart)
+    bad_pdf.unlink()
+    with database.SessionLocal() as db:
+        doc = db.query(models.Document).filter(models.Document.id == doc_id).first()
+        doc.content = "Recovered extracted text from DB"
+        db.commit()
+
+    retry_resp = client.post(f"/api/v1/files/{doc_id}/retry", headers=headers)
+    assert retry_resp.status_code == 200
+    assert retry_resp.json()["embedding_status"] == "pending"
+    assert retry_resp.json()["error_message"] is None
+
