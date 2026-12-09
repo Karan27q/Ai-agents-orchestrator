@@ -35,23 +35,67 @@ from routes import auth, workflows, agents, files, search, notifications, ws, ob
 from sqlalchemy import text
 
 
+def _postgres_schema_ready() -> bool:
+    """Single-connection check so warm-DB cold starts skip ~20 redundant DDL round-trips."""
+    if os.getenv("FORCE_SCHEMA_SYNC", "").strip().lower() in {"1", "true", "yes"}:
+        return False
+    expected_tables = list(Base.metadata.tables.keys())
+    try:
+        with engine.connect() as conn:
+            ready = conn.execute(
+                text(
+                    "SELECT ("
+                    "  (SELECT COUNT(*) FROM information_schema.tables "
+                    "   WHERE table_schema = 'public' AND table_name = ANY(:names)) = :expected_count"
+                    ") AND EXISTS ("
+                    "  SELECT 1 FROM information_schema.columns "
+                    "  WHERE table_schema = 'public' AND table_name = 'queue_tasks' "
+                    "  AND column_name = 'next_retry_at'"
+                    ")"
+                ),
+                {"names": expected_tables, "expected_count": len(expected_tables)},
+            ).scalar()
+            return bool(ready)
+    except Exception:
+        return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Ensure pgvector extension exists on Postgres deployments before creating Vector columns
-    if engine.dialect.name == "postgresql":
-        try:
-            with engine.begin() as conn:
-                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-        except Exception as exc:
-            print(
-                f"[DB] Warning: could not ensure pgvector extension ({exc}). "
-                "If startup fails with 'type \"vector\" does not exist', run "
-                "'CREATE EXTENSION IF NOT EXISTS vector;' in your database SQL editor."
-            )
+    skip_ddl = engine.dialect.name == "postgresql" and _postgres_schema_ready()
+    if not skip_ddl:
+        # Ensure pgvector extension exists on Postgres deployments before creating Vector columns.
+        # Prefer Supabase's `extensions` schema when present to avoid `Extension in Public` warnings.
+        if engine.dialect.name == "postgresql":
+            try:
+                with engine.begin() as conn:
+                    has_ext_schema = conn.execute(
+                        text("SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = 'extensions')")
+                    ).scalar()
+                    if has_ext_schema:
+                        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions"))
+                    else:
+                        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            except Exception as exc:
+                print(
+                    f"[DB] Warning: could not ensure pgvector extension ({exc}). "
+                    "If startup fails with 'type \"vector\" does not exist', run "
+                    "'CREATE EXTENSION IF NOT EXISTS vector;' in your database SQL editor."
+                )
 
-    # Ensure database tables and additive columns exist at startup rather than at import time
-    Base.metadata.create_all(bind=engine)
-    ensure_schema_columns()
+        # Ensure database tables and additive columns exist at startup rather than at import time
+        Base.metadata.create_all(bind=engine)
+        ensure_schema_columns()
+
+        if engine.dialect.name == "postgresql":
+            try:
+                with engine.begin() as conn:
+                    for table_name in Base.metadata.tables.keys():
+                        conn.execute(
+                            text(f'ALTER TABLE public."{table_name}" ENABLE ROW LEVEL SECURITY')
+                        )
+            except Exception as exc:
+                print(f"[DB] Note: could not enable RLS on public tables: {exc}")
 
     # Start persistent task queue workers
     await start_queue_workers()

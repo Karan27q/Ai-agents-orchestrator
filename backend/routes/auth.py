@@ -81,10 +81,12 @@ def register(user_in: UserRegister, db: Session = Depends(get_db)):
         email_verified=False
     )
     db.add(user)
+    db.flush()
+
+    verification_token = auth.create_email_verification_token(db, user.id, commit=False)
     db.commit()
     db.refresh(user)
 
-    verification_token = auth.create_email_verification_token(db, user.id)
     if os.getenv("ENV", "development").lower() == "development":
         print(f"[DEV] Email verification token generated for user_id={user.id}: {verification_token.token}")
 

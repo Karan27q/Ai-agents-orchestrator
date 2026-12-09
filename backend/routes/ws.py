@@ -1,3 +1,4 @@
+import asyncio
 import json
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query, status
 from sqlalchemy.orm import Session
@@ -8,20 +9,25 @@ from ws_manager import manager
 router = APIRouter(tags=["websockets"])
 
 
+def _authenticate_ws_token(token: str) -> int:
+    db: Session = SessionLocal()
+    try:
+        user = auth.get_current_user(token=token, db=db)
+        return user.id
+    finally:
+        db.close()
+
+
 @router.websocket("/ws/notifications")
 async def websocket_notifications(websocket: WebSocket, token: str = Query(None)):
     user_id = None
 
     if token:
-        db: Session = SessionLocal()
         try:
-            user = auth.get_current_user(token=token, db=db)
-            user_id = user.id
+            user_id = await asyncio.to_thread(_authenticate_ws_token, token)
         except Exception:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
-        finally:
-            db.close()
         await manager.connect(websocket, user_id)
     else:
         # Allow authenticating via the first WebSocket message so JWTs stay out of URLs/logs.
@@ -33,12 +39,7 @@ async def websocket_notifications(websocket: WebSocket, token: str = Query(None)
             if not msg_token:
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
-            db: Session = SessionLocal()
-            try:
-                user = auth.get_current_user(token=msg_token, db=db)
-                user_id = user.id
-            finally:
-                db.close()
+            user_id = await asyncio.to_thread(_authenticate_ws_token, msg_token)
         except Exception:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return

@@ -134,8 +134,11 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     except Exception:
         return False
 
+BCRYPT_ROUNDS = int(os.getenv("BCRYPT_ROUNDS", "10"))
+
+
 def get_password_hash(password: str) -> str:
-    salt = bcrypt.gensalt()
+    salt = bcrypt.gensalt(rounds=BCRYPT_ROUNDS)
     hashed = bcrypt.hashpw(password.encode('utf-8'), salt)
     return hashed.decode('utf-8')
 
@@ -153,7 +156,13 @@ def create_access_token(data: dict, expires_delta: Optional[datetime.timedelta] 
 def _create_token_string() -> str:
     return secrets.token_urlsafe(40)
 
-def _create_user_token(db: Session, user_id: int, token_type: str, expires_delta: datetime.timedelta) -> models.UserToken:
+def _create_user_token(
+    db: Session,
+    user_id: int,
+    token_type: str,
+    expires_delta: datetime.timedelta,
+    commit: bool = True,
+) -> models.UserToken:
     token_value = _create_token_string()
     expires_at = datetime.datetime.utcnow() + expires_delta
     token = models.UserToken(
@@ -164,15 +173,22 @@ def _create_user_token(db: Session, user_id: int, token_type: str, expires_delta
         revoked=False
     )
     db.add(token)
-    db.commit()
-    db.refresh(token)
+    if commit:
+        db.commit()
+        db.refresh(token)
     return token
 
 def create_refresh_token(db: Session, user_id: int) -> models.UserToken:
     return _create_user_token(db, user_id, "refresh", datetime.timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS))
 
-def create_email_verification_token(db: Session, user_id: int) -> models.UserToken:
-    return _create_user_token(db, user_id, "email_verification", datetime.timedelta(hours=EMAIL_VERIFICATION_EXPIRE_HOURS))
+def create_email_verification_token(db: Session, user_id: int, commit: bool = True) -> models.UserToken:
+    return _create_user_token(
+        db,
+        user_id,
+        "email_verification",
+        datetime.timedelta(hours=EMAIL_VERIFICATION_EXPIRE_HOURS),
+        commit=commit,
+    )
 
 def create_password_reset_token(db: Session, user_id: int) -> models.UserToken:
     return _create_user_token(db, user_id, "password_reset", datetime.timedelta(hours=PASSWORD_RESET_EXPIRE_HOURS))

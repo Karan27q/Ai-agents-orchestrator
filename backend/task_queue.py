@@ -9,8 +9,10 @@ Enhanced async task queue with:
 
 import asyncio
 import json
+import threading
 import traceback
 import time
+import weakref
 from typing import Callable, Coroutine, Any, Optional, Dict
 from datetime import datetime, timedelta
 import os
@@ -22,7 +24,8 @@ import models
 from database import SessionLocal, get_db_context
 import url_safety
 
-WORKER_COUNT = int(os.getenv("TASK_QUEUE_WORKERS", "4"))
+WORKER_COUNT = int(os.getenv("TASK_QUEUE_WORKERS", "2"))
+POLL_INTERVAL_SECONDS = float(os.getenv("TASK_QUEUE_POLL_INTERVAL", "5.0"))
 RETRY_BASE_DELAY = 5  # seconds
 MAX_RETRY_DELAY = 300  # 5 minutes max between retries
 
@@ -36,6 +39,25 @@ class PersistentTaskQueue:
     
     def __init__(self):
         self.http_client: Optional[httpx.AsyncClient] = None
+        self._wake_events: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event]" = weakref.WeakKeyDictionary()
+        self._wake_lock = threading.Lock()
+
+    def _get_wake_event(self) -> Optional[asyncio.Event]:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        with self._wake_lock:
+            ev = self._wake_events.get(loop)
+            if ev is None:
+                ev = asyncio.Event()
+                self._wake_events[loop] = ev
+            return ev
+
+    def notify_workers(self) -> None:
+        ev = self._get_wake_event()
+        if ev is not None:
+            ev.set()
     
     async def get_http_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client for webhook delivery."""
@@ -66,28 +88,32 @@ class PersistentTaskQueue:
         if webhook_url:
             url_safety.validate_outbound_url(webhook_url)
 
-        db = SessionLocal()
-        try:
-            task = models.QueueTask(
-                task_type=task_type,
-                payload=json.dumps(payload),
-                status="pending",
-                max_retries=max_retries,
-                timeout_seconds=timeout_seconds,
-                webhook_url=webhook_url,
-                workflow_run_id=workflow_run_id,
-                document_id=document_id,
-                organization_id=organization_id,
-                created_by=created_by,
-            )
-            db.add(task)
-            db.commit()
-            db.refresh(task)
-            task_id = task.id
-            print(f"[QUEUE] Task {task_id} ({task_type}) enqueued")
-            return task_id
-        finally:
-            db.close()
+        def _insert() -> int:
+            db = SessionLocal()
+            try:
+                task = models.QueueTask(
+                    task_type=task_type,
+                    payload=json.dumps(payload),
+                    status="pending",
+                    max_retries=max_retries,
+                    timeout_seconds=timeout_seconds,
+                    webhook_url=webhook_url,
+                    workflow_run_id=workflow_run_id,
+                    document_id=document_id,
+                    organization_id=organization_id,
+                    created_by=created_by,
+                )
+                db.add(task)
+                db.commit()
+                db.refresh(task)
+                return task.id
+            finally:
+                db.close()
+
+        task_id = await asyncio.to_thread(_insert)
+        self.notify_workers()
+        print(f"[QUEUE] Task {task_id} ({task_type}) enqueued")
+        return task_id
     
     async def _send_webhook(
         self,
@@ -125,23 +151,27 @@ class PersistentTaskQueue:
         progress_message: str,
     ):
         """Update task progress in database and send webhook if configured."""
-        db = SessionLocal()
-        try:
-            task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
-            if task:
+        def _update() -> Optional[str]:
+            db = SessionLocal()
+            try:
+                task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
+                if not task:
+                    return None
                 task.progress_percent = progress_percent
                 task.progress_message = progress_message
                 db.commit()
-                
-                if task.webhook_url:
-                    await self._send_webhook(
-                        task.webhook_url,
-                        "progress",
-                        task_id,
-                        {"progress": progress_percent, "message": progress_message},
-                    )
-        finally:
-            db.close()
+                return task.webhook_url
+            finally:
+                db.close()
+
+        webhook_url = await asyncio.to_thread(_update)
+        if webhook_url:
+            await self._send_webhook(
+                webhook_url,
+                "progress",
+                task_id,
+                {"progress": progress_percent, "message": progress_message},
+            )
     
     async def _handle_task_completion(
         self,
@@ -149,27 +179,30 @@ class PersistentTaskQueue:
         result: Any,
     ):
         """Mark task as completed and send webhook."""
-        db = SessionLocal()
-        try:
-            task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
-            if task:
+        def _complete() -> Optional[str]:
+            db = SessionLocal()
+            try:
+                task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
+                if not task:
+                    return None
                 task.status = "completed"
                 task.completed_at = datetime.utcnow()
                 task.result = json.dumps(result) if result is not None else None
                 task.progress_percent = 100
                 db.commit()
-                
-                if task.webhook_url:
-                    await self._send_webhook(
-                        task.webhook_url,
-                        "completed",
-                        task_id,
-                        {"result": result},
-                    )
-                
-                print(f"[QUEUE] Task {task_id} completed successfully")
-        finally:
-            db.close()
+                return task.webhook_url
+            finally:
+                db.close()
+
+        webhook_url = await asyncio.to_thread(_complete)
+        if webhook_url:
+            await self._send_webhook(
+                webhook_url,
+                "completed",
+                task_id,
+                {"result": result},
+            )
+        print(f"[QUEUE] Task {task_id} completed successfully")
     
     async def _handle_task_failure(
         self,
@@ -179,47 +212,51 @@ class PersistentTaskQueue:
         retryable: bool = True,
     ):
         """Handle task failure with non-blocking scheduled retry or dead-letter routing."""
-        db = SessionLocal()
-        try:
-            task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
-            if not task:
-                return
+        def _fail():
+            db = SessionLocal()
+            try:
+                task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
+                if not task:
+                    return None
 
-            task.error_message = error_message
-            task.error_traceback = error_traceback
-            task.retry_count += 1
+                task.error_message = error_message
+                task.error_traceback = error_traceback
+                task.retry_count += 1
 
-            if retryable and task.retry_count < task.max_retries:
-                # Calculate exponential backoff: 5s, 25s, 125s (max 5min)
-                delay = min(
-                    RETRY_BASE_DELAY ** task.retry_count,
-                    MAX_RETRY_DELAY,
-                )
-                task.status = "retrying"
-                task.started_at = None
-                task.next_retry_at = datetime.utcnow() + timedelta(seconds=delay)
-                task.progress_message = f"Retry {task.retry_count}/{task.max_retries} in {delay}s"
-                print(f"[QUEUE] Task {task_id} scheduled to retry in {delay}s (attempt {task.retry_count}/{task.max_retries})")
-                db.commit()
-            else:
-                # Permanent failure or max retries exhausted -> dead-letter queue
+                if retryable and task.retry_count < task.max_retries:
+                    delay = min(
+                        RETRY_BASE_DELAY ** task.retry_count,
+                        MAX_RETRY_DELAY,
+                    )
+                    task.status = "retrying"
+                    task.started_at = None
+                    task.next_retry_at = datetime.utcnow() + timedelta(seconds=delay)
+                    task.progress_message = f"Retry {task.retry_count}/{task.max_retries} in {delay}s"
+                    print(f"[QUEUE] Task {task_id} scheduled to retry in {delay}s (attempt {task.retry_count}/{task.max_retries})")
+                    db.commit()
+                    return None
+
                 task.status = "dead_letter"
                 task.next_retry_at = None
                 task.completed_at = datetime.utcnow()
                 task.progress_message = "Moved to dead-letter queue"
                 webhook_url = task.webhook_url
-                print(f"[QUEUE] Task {task_id} moved to dead-letter queue (retryable={retryable}, attempts={task.retry_count})")
+                retries_used = task.retry_count
+                print(f"[QUEUE] Task {task_id} moved to dead-letter queue (retryable={retryable}, attempts={retries_used})")
                 db.commit()
+                return (webhook_url, retries_used) if webhook_url else None
+            finally:
+                db.close()
 
-                if webhook_url:
-                    await self._send_webhook(
-                        webhook_url,
-                        "dead_letter",
-                        task_id,
-                        {"error": error_message, "retries": task.retry_count},
-                    )
-        finally:
-            db.close()
+        dlq_info = await asyncio.to_thread(_fail)
+        if dlq_info:
+            webhook_url, retries_used = dlq_info
+            await self._send_webhook(
+                webhook_url,
+                "dead_letter",
+                task_id,
+                {"error": error_message, "retries": retries_used},
+            )
 
     async def _execute_task(self, task_id: int, timeout_seconds: int, task_func: Callable, *args, **kwargs):
         """Execute a task that has already been atomically claimed by a worker."""
@@ -255,58 +292,61 @@ class PersistentTaskQueue:
         The conditional UPDATE is what makes this safe with several workers:
         only one of them can flip a given row from "pending"/"retrying" to "running".
         """
-        db = SessionLocal()
-        try:
-            now = datetime.utcnow()
-            candidate = (
-                db.query(models.QueueTask)
-                .filter(
-                    or_(
-                        models.QueueTask.status == "pending",
-                        and_(
-                            models.QueueTask.status == "retrying",
-                            or_(
-                                models.QueueTask.next_retry_at.is_(None),
-                                models.QueueTask.next_retry_at <= now,
+        def _claim() -> Optional[Dict[str, Any]]:
+            db = SessionLocal()
+            try:
+                now = datetime.utcnow()
+                candidate = (
+                    db.query(models.QueueTask)
+                    .filter(
+                        or_(
+                            models.QueueTask.status == "pending",
+                            and_(
+                                models.QueueTask.status == "retrying",
+                                or_(
+                                    models.QueueTask.next_retry_at.is_(None),
+                                    models.QueueTask.next_retry_at <= now,
+                                ),
                             ),
-                        ),
+                        )
+                    )
+                    .order_by(models.QueueTask.created_at)
+                    .first()
+                )
+                if not candidate:
+                    return None
+
+                task_id = candidate.id
+                task_type = candidate.task_type
+                payload_raw = candidate.payload
+                timeout_seconds = candidate.timeout_seconds or 300
+
+                claimed = (
+                    db.query(models.QueueTask)
+                    .filter(
+                        models.QueueTask.id == task_id,
+                        models.QueueTask.status.in_(["pending", "retrying"]),
+                    )
+                    .update(
+                        {"status": "running", "started_at": now, "next_retry_at": None},
+                        synchronize_session=False,
                     )
                 )
-                .order_by(models.QueueTask.created_at)
-                .first()
-            )
-            if not candidate:
-                return None
+                db.commit()
 
-            task_id = candidate.id
-            task_type = candidate.task_type
-            payload_raw = candidate.payload
-            timeout_seconds = candidate.timeout_seconds or 300
+                if not claimed:
+                    return None
 
-            claimed = (
-                db.query(models.QueueTask)
-                .filter(
-                    models.QueueTask.id == task_id,
-                    models.QueueTask.status.in_(["pending", "retrying"]),
-                )
-                .update(
-                    {"status": "running", "started_at": now, "next_retry_at": None},
-                    synchronize_session=False,
-                )
-            )
-            db.commit()
+                return {
+                    "id": task_id,
+                    "task_type": task_type,
+                    "payload": payload_raw,
+                    "timeout_seconds": timeout_seconds,
+                }
+            finally:
+                db.close()
 
-            if not claimed:
-                return None
-
-            return {
-                "id": task_id,
-                "task_type": task_type,
-                "payload": payload_raw,
-                "timeout_seconds": timeout_seconds,
-            }
-        finally:
-            db.close()
+        return await asyncio.to_thread(_claim)
 
     async def recover_stuck_tasks(self):
         """
@@ -315,52 +355,62 @@ class PersistentTaskQueue:
         Anything left in "running" past its timeout, or legacy "retrying" tasks
         without a scheduled next_retry_at, goes back to "pending".
         """
-        db = SessionLocal()
-        try:
-            now = datetime.utcnow()
-            stuck = (
-                db.query(models.QueueTask)
-                .filter(models.QueueTask.status.in_(["running", "retrying"]))
-                .all()
-            )
-            recovered = 0
-            for task in stuck:
-                if task.status == "retrying":
-                    if task.next_retry_at is None or task.next_retry_at <= now:
+        def _recover():
+            db = SessionLocal()
+            try:
+                now = datetime.utcnow()
+                stuck = (
+                    db.query(models.QueueTask)
+                    .filter(models.QueueTask.status.in_(["running", "retrying"]))
+                    .all()
+                )
+                recovered = 0
+                for task in stuck:
+                    if task.status == "retrying":
+                        if task.next_retry_at is None or task.next_retry_at <= now:
+                            task.status = "pending"
+                            task.started_at = None
+                            task.next_retry_at = None
+                            recovered += 1
+                        continue
+
+                    if task.started_at is None:
+                        continue
+
+                    deadline = task.started_at + timedelta(seconds=task.timeout_seconds or 300)
+                    if now > deadline:
                         task.status = "pending"
                         task.started_at = None
-                        task.next_retry_at = None
                         recovered += 1
-                    continue
 
-                if task.started_at is None:
-                    continue
+                if recovered:
+                    db.commit()
+                    print(f"[QUEUE] Recovered {recovered} abandoned task(s)")
+            finally:
+                db.close()
 
-                deadline = task.started_at + timedelta(seconds=task.timeout_seconds or 300)
-                if now > deadline:
-                    task.status = "pending"
-                    task.started_at = None
-                    recovered += 1
-
-            if recovered:
-                db.commit()
-                print(f"[QUEUE] Recovered {recovered} abandoned task(s)")
-        finally:
-            db.close()
+        await asyncio.to_thread(_recover)
 
     async def process_pending_tasks(self):
         """
         Worker loop: continuously claim and process pending tasks from database.
-        Handles retries by re-querying pending tasks.
+        Uses asyncio.to_thread for DB I/O and wakes immediately on enqueue_task.
         """
         print(f"[QUEUE] Worker started (processing pending tasks)")
+        wake_event = self._get_wake_event()
 
         while True:
             try:
                 claimed = await self._claim_next_task()
                 if not claimed:
-                    # No pending tasks, wait and retry
-                    await asyncio.sleep(1)
+                    if wake_event is not None:
+                        wake_event.clear()
+                        try:
+                            await asyncio.wait_for(wake_event.wait(), timeout=POLL_INTERVAL_SECONDS)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(POLL_INTERVAL_SECONDS)
                     continue
 
                 task_id = claimed["id"]
@@ -540,53 +590,58 @@ async def stop_queue_workers():
 
 async def get_task_status(task_id: int) -> Optional[Dict[str, Any]]:
     """Query task status and progress."""
-    db = SessionLocal()
-    try:
-        task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
-        if not task:
-            return None
-        
-        return {
-            "id": task.id,
-            "task_type": task.task_type,
-            "status": task.status,
-            "progress_percent": task.progress_percent,
-            "progress_message": task.progress_message,
-            "retry_count": task.retry_count,
-            "max_retries": task.max_retries,
-            "created_at": task.created_at.isoformat() if task.created_at else None,
-            "started_at": task.started_at.isoformat() if task.started_at else None,
-            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
-            "error_message": task.error_message,
-            "result": json.loads(task.result) if task.result else None,
-        }
-    finally:
-        db.close()
+    def _query() -> Optional[Dict[str, Any]]:
+        db = SessionLocal()
+        try:
+            task = db.query(models.QueueTask).filter(models.QueueTask.id == task_id).first()
+            if not task:
+                return None
+            return {
+                "id": task.id,
+                "task_type": task.task_type,
+                "status": task.status,
+                "progress_percent": task.progress_percent,
+                "progress_message": task.progress_message,
+                "retry_count": task.retry_count,
+                "max_retries": task.max_retries,
+                "created_at": task.created_at.isoformat() if task.created_at else None,
+                "started_at": task.started_at.isoformat() if task.started_at else None,
+                "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+                "error_message": task.error_message,
+                "result": json.loads(task.result) if task.result else None,
+            }
+        finally:
+            db.close()
+
+    return await asyncio.to_thread(_query)
 
 
 async def get_dead_letter_tasks(limit: int = 50, organization_id: Optional[int] = None) -> list:
     """Query dead-letter queue tasks, optionally scoped to an organization."""
-    db = SessionLocal()
-    try:
-        query = db.query(models.QueueTask).filter(models.QueueTask.status == "dead_letter")
-        if organization_id is not None:
-            query = query.filter(models.QueueTask.organization_id == organization_id)
-        tasks = (
-            query
-            .order_by(models.QueueTask.completed_at.desc())
-            .limit(limit)
-            .all()
-        )
-        return [
-            {
-                "id": t.id,
-                "task_type": t.task_type,
-                "organization_id": t.organization_id,
-                "error_message": t.error_message,
-                "completed_at": t.completed_at.isoformat() if t.completed_at else None,
-                "retry_count": t.retry_count,
-            }
-            for t in tasks
-        ]
-    finally:
-        db.close()
+    def _query() -> list:
+        db = SessionLocal()
+        try:
+            query = db.query(models.QueueTask).filter(models.QueueTask.status == "dead_letter")
+            if organization_id is not None:
+                query = query.filter(models.QueueTask.organization_id == organization_id)
+            tasks = (
+                query
+                .order_by(models.QueueTask.completed_at.desc())
+                .limit(limit)
+                .all()
+            )
+            return [
+                {
+                    "id": t.id,
+                    "task_type": t.task_type,
+                    "organization_id": t.organization_id,
+                    "error_message": t.error_message,
+                    "completed_at": t.completed_at.isoformat() if t.completed_at else None,
+                    "retry_count": t.retry_count,
+                }
+                for t in tasks
+            ]
+        finally:
+            db.close()
+
+    return await asyncio.to_thread(_query)
