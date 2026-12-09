@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { parseUtcDate } from '../config.js';
 import { 
   GitBranch, Plus, Save, Play, X, Trash2, ArrowRight, Settings, 
   Terminal, Shield, FileCode, CheckCircle, RefreshCw, Layers, Clock
@@ -84,7 +85,7 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
     setWfDesc('Describe your automation pipeline');
     // Start with a trigger node
     setNodes([
-      { id: 'node_trigger', type: 'trigger', label: 'Trigger Event', x: 50, y: 150, data: {} }
+      { id: 'node_trigger', type: 'trigger', label: 'Trigger Event', x: 50, y: 150, data: { label: 'Trigger Event' } }
     ]);
     setEdges([]);
     setSelectedNode(null);
@@ -98,10 +99,15 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
     setWfDesc(wf.description || '');
     try {
       const parsed = JSON.parse(wf.workflow_json);
-      setNodes(parsed.nodes || []);
+      const normalizedNodes = (parsed.nodes || []).map((n) => ({
+        ...n,
+        label: n.label || n.data?.label || n.id,
+        data: n.data || {},
+      }));
+      setNodes(normalizedNodes);
       setEdges(parsed.edges || []);
     } catch (e) {
-      setNodes([{ id: 'node_trigger', type: 'trigger', label: 'Trigger Event', x: 50, y: 150, data: {} }]);
+      setNodes([{ id: 'node_trigger', type: 'trigger', label: 'Trigger Event', x: 50, y: 150, data: { label: 'Trigger Event' } }]);
       setEdges([]);
     }
     setSelectedNode(null);
@@ -243,7 +249,7 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
       label,
       x: 300,
       y: 150 + (prev.length * 20) % 150,
-      data: defaultData
+      data: { ...defaultData, label }
     }]);
   };
 
@@ -304,8 +310,8 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
 
   const updateNodeLabel = (label) => {
     if (!selectedNode) return;
-    setNodes(prev => prev.map(n => n.id === selectedNode.id ? { ...n, label } : n));
-    setSelectedNode(prev => ({ ...prev, label }));
+    setNodes(prev => prev.map(n => n.id === selectedNode.id ? { ...n, label, data: { ...n.data, label } } : n));
+    setSelectedNode(prev => ({ ...prev, label, data: { ...prev.data, label } }));
   };
 
   return (
@@ -391,14 +397,25 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
 
             {/* Connection mode indicator */}
             {connectionSource && (
-              <div className="absolute top-24 left-4 bg-indigo-600 text-white px-3 py-1 rounded-full text-[10px] font-bold z-10 animate-bounce">
-                Click target node to connect from {connectionSource}
+              <div className="absolute top-24 left-4 bg-indigo-600 text-white px-3 py-1 rounded-full text-[10px] font-bold z-10 flex items-center gap-2">
+                <span>Click target node to connect from {connectionSource}</span>
+                <button
+                  type="button"
+                  onClick={() => setConnectionSource(null)}
+                  className="underline hover:text-zinc-200"
+                >
+                  Cancel
+                </button>
               </div>
             )}
 
             {/* Canvas Body */}
             <div 
               ref={canvasRef}
+              onClick={() => {
+                if (connectionSource) setConnectionSource(null);
+                setSelectedNode(null);
+              }}
               onMouseMove={handleCanvasMouseMove}
               onMouseUp={handleCanvasMouseUp}
               onMouseLeave={handleCanvasMouseUp}
@@ -613,8 +630,12 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
                     <label className="block text-[10px] text-zinc-500 font-semibold uppercase mb-1">Wait Duration (Seconds)</label>
                     <input 
                       type="number" 
-                      value={selectedNode.data.seconds} 
-                      onChange={e => updateNodeData('seconds', parseInt(e.target.value) || 1)}
+                      min="0"
+                      value={selectedNode.data.seconds ?? 0} 
+                      onChange={e => {
+                        const parsed = parseInt(e.target.value, 10);
+                        updateNodeData('seconds', Number.isNaN(parsed) ? 0 : Math.max(0, parsed));
+                      }}
                       className="w-full bg-zinc-900 border border-zinc-800 rounded p-2 text-white font-mono"
                     />
                   </div>
@@ -784,7 +805,7 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
                   <div key={run.id} className="flex items-center justify-between p-3 bg-zinc-950/40 border border-zinc-800 rounded-xl text-xs">
                     <div>
                       <span className="text-white font-bold">Run #{run.id}</span>
-                      <span className="text-zinc-500 ml-3">{new Date(run.started_at).toLocaleString()}</span>
+                      <span className="text-zinc-500 ml-3">{parseUtcDate(run.started_at).toLocaleString()}</span>
                     </div>
                     <div className="flex items-center gap-3">
                       <span className={`px-2 py-0.5 rounded-full font-bold text-[9px] uppercase border ${

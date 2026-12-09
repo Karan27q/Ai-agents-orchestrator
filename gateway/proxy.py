@@ -56,22 +56,24 @@ async def _get_client() -> httpx.AsyncClient:
     return _http_client
 
 
-@app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+@app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
 async def proxy(path: str, request: Request):
-    url = f"{TARGET_BASE}/{path}"
+    clean_path = path.lstrip("/")
+    if TARGET_BASE.endswith("/api/v1") and clean_path.startswith("api/v1/"):
+        clean_path = clean_path[len("api/v1/"):]
+    url = f"{TARGET_BASE}/{clean_path}" if clean_path else TARGET_BASE
     headers = {
         k: v
         for k, v in request.headers.items()
         if k.lower() not in (_HOP_BY_HOP_HEADERS | {"host"})
     }
-    body = await request.body()
     client = await _get_client()
 
     upstream_req = client.build_request(
         request.method,
         url,
         headers=headers,
-        content=body,
+        content=request.stream(),
         params=request.query_params,
     )
 
@@ -129,17 +131,27 @@ async def proxy_websocket(path: str, websocket: WebSocket):
         return
 
     ws_base = TARGET_BASE.replace("https://", "wss://").replace("http://", "ws://")
+    clean_path = path.lstrip("/")
+    if ws_base.endswith("/api/v1") and clean_path.startswith("api/v1/"):
+        clean_path = clean_path[len("api/v1/"):]
     query = websocket.url.query
-    upstream_url = f"{ws_base}/{path}" + (f"?{query}" if query else "")
+    upstream_url = (f"{ws_base}/{clean_path}" if clean_path else ws_base) + (f"?{query}" if query else "")
 
-    await websocket.accept()
     try:
         async with websockets.connect(upstream_url) as upstream_ws:
+            await websocket.accept()
+
             async def client_to_upstream():
                 try:
                     while True:
-                        msg = await websocket.receive_text()
-                        await upstream_ws.send(msg)
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            await upstream_ws.close()
+                            break
+                        if msg.get("text") is not None:
+                            await upstream_ws.send(msg["text"])
+                        elif msg.get("bytes") is not None:
+                            await upstream_ws.send(msg["bytes"])
                 except WebSocketDisconnect:
                     await upstream_ws.close()
 
@@ -153,7 +165,14 @@ async def proxy_websocket(path: str, websocket: WebSocket):
                 except Exception:
                     pass
 
-            await asyncio.gather(client_to_upstream(), upstream_to_client())
+            tasks = {
+                asyncio.create_task(client_to_upstream()),
+                asyncio.create_task(upstream_to_client()),
+            }
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
     except Exception:
         try:
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)

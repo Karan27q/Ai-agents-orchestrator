@@ -171,9 +171,8 @@ def check_permission_sync(
         ).first()
 
         if resource_perm:
-            if resource_perm.expires_at and datetime.utcnow() > resource_perm.expires_at:
-                return False
-            return True
+            if not resource_perm.expires_at or datetime.utcnow() <= resource_perm.expires_at:
+                return True
 
     # Fall back to role-based permissions
     role_permissions = DEFAULT_ROLE_PERMISSIONS.get(user.role, [])

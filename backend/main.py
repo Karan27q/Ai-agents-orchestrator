@@ -43,19 +43,22 @@ async def lifespan(app: FastAPI):
     # Start persistent task queue workers
     await start_queue_workers()
 
-    # Warm up FAISS vector index
-    from database import SessionLocal
-    import vector_store
-    db = SessionLocal()
-    try:
-        vector_store.warm_faiss_index(db)
-    finally:
-        db.close()
+    # Warm up FAISS vector index for SQLite deployments (Postgres uses pgvector directly)
+    if engine.dialect.name != "postgresql":
+        from database import SessionLocal
+        import vector_store
+        db = SessionLocal()
+        try:
+            vector_store.warm_faiss_index(db)
+        finally:
+            db.close()
 
     try:
         yield
     finally:
         await stop_queue_workers()
+        from workflow_engine import close_http_clients
+        await close_http_clients()
 
 
 app = FastAPI(
@@ -177,37 +180,44 @@ app.include_router(tasks.router, prefix="/api/v1")
 app.include_router(iam.router, prefix="/api/v1")
 
 # Mount static files for frontend (Must be mounted after API routes).
-# Prefer the Vite build output; fall back to the source tree for local dev.
+# Prefer the Vite build output; fall back to the source tree only in local dev.
 frontend_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../frontend"))
 dist_dir = os.path.join(frontend_root, "dist")
+is_dev = os.getenv("ENV", "development").lower() == "development"
+frontend_dir = None
 if os.getenv("FRONTEND_DIR"):
     frontend_dir = os.getenv("FRONTEND_DIR")
 elif os.path.isdir(dist_dir):
     frontend_dir = dist_dir
-else:
+elif is_dev:
     frontend_dir = frontend_root
     print("[FRONTEND] frontend/dist not found; run `npm run build` in frontend/ for the production bundle.")
-if os.path.exists(frontend_dir):
+else:
+    print("[FRONTEND] ERROR: frontend/dist not found in non-development mode; static SPA not mounted.")
+if frontend_dir and os.path.exists(frontend_dir):
     app.mount("/", StaticFiles(directory=frontend_dir, html=True), name="static")
 
 if __name__ == "__main__":
     import uvicorn
-    
+
     port = int(os.getenv("PORT", 8000))
     # Keep one worker by default: the FAISS index, LLM/user/session caches and
     # the WebSocket registry are in-process, so extra workers each get their
     # own copy and search/notification results become inconsistent.
     workers = int(os.getenv("WORKERS", 1))
-    
+    reload_enabled = os.getenv("ENV", "development").lower() == "development"
+
+    run_kwargs = {
+        "host": "0.0.0.0",
+        "port": port,
+        "reload": reload_enabled,
+        "limit_concurrency": 1000,
+        "limit_max_requests": 10000,
+        "timeout_keep_alive": 65,
+        "access_log": reload_enabled,
+    }
+    if not reload_enabled:
+        run_kwargs["workers"] = workers
+
     # Optimized uvicorn settings for maximum throughput
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=port,
-        reload=os.getenv("ENV", "development") == "development",
-        workers=workers,
-        limit_concurrency=1000,
-        limit_max_requests=10000,
-        timeout_keep_alive=65,
-        access_log=os.getenv("ENV", "development") == "development",
-    )
+    uvicorn.run("main:app", **run_kwargs)

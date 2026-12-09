@@ -423,6 +423,8 @@ class PersistentTaskQueue:
                 models.WorkflowRun.id == workflow_run_id
             ).first()
             if run and run.status == "failed":
+                if engine.permanent_failure:
+                    raise NonRetryableTaskError(f"Workflow run {workflow_run_id} failed permanently")
                 raise RuntimeError(f"Workflow run {workflow_run_id} failed")
             return {
                 "workflow_run_id": workflow_run_id,

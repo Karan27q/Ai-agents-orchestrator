@@ -30,6 +30,7 @@ function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRunId, setSelectedRunId] = useState(null);
   const [loading, setLoading] = useState(!!token);
+  const isAuthenticated = Boolean(token);
 
   const handleAuthSuccess = (accessToken, refreshToken) => {
     localStorage.setItem('token', accessToken);
@@ -125,8 +126,8 @@ function App() {
   };
 
   useEffect(() => {
-    if (token) {
-      localStorage.setItem('token', token);
+    if (isAuthenticated) {
+      setLoading((prev) => (user ? prev : true));
       // Fetch user profile
       apiFetch('/auth/me')
         .then(userData => {
@@ -144,7 +145,7 @@ function App() {
       setUser(null);
       setLoading(false);
     }
-  }, [token]);
+  }, [isAuthenticated]);
 
   const fetchNotifications = async () => {
     try {
@@ -171,7 +172,7 @@ function App() {
 
   // Real-time WebSocket notifications with fallback polling when disconnected
   useEffect(() => {
-    if (!token) {
+    if (!isAuthenticated) {
       setSyncStatus('offline');
       return;
     }
@@ -250,7 +251,7 @@ function App() {
         ws.close();
       }
     };
-  }, [token]);
+  }, [isAuthenticated]);
 
   if (loading) {
     return (

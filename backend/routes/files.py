@@ -1,5 +1,6 @@
 import os
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, Query
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, ConfigDict
 from typing import List
@@ -14,8 +15,9 @@ import task_queue
 
 router = APIRouter(prefix="/files", tags=["files"])
 
-# Local directory to store uploaded files
-UPLOAD_DIR = "./uploaded_files"
+# Local directory to store uploaded files (anchored to backend/ by default)
+_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+UPLOAD_DIR = os.getenv("UPLOAD_DIR") or os.path.join(_BACKEND_DIR, "uploaded_files")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))  # 25 MB default
 
@@ -102,15 +104,36 @@ def process_file_in_background(db_session_factory, document_id: int, file_path: 
                 chunks.append(text[start:end])
                 start += chunk_size - overlap
 
-        # 3. Batch embeddings & single commit
-        vector_store.store_chunks_batch(db, doc.id, chunks, organization_id=doc.organization_id)
-                
+        # 3. Check document still exists before indexing (guards concurrent delete)
+        org_id = doc.organization_id
+        owner_id = doc.owner_id
+        file_name = doc.file_name
+        still_exists = db.query(models.Document.id).filter(models.Document.id == document_id).first()
+        if not still_exists:
+            print(f"[FILES] Document {document_id} deleted before indexing; skipping.")
+            return
+
+        # 4. Batch embeddings & single commit
+        try:
+            vector_store.store_chunks_batch(db, document_id, chunks, organization_id=org_id)
+        except IntegrityError:
+            db.rollback()
+            if not db.query(models.Document.id).filter(models.Document.id == document_id).first():
+                vector_store.rebuild_org_faiss_index(db, org_id)
+                return
+            raise
+
+        doc = db.query(models.Document).filter(models.Document.id == document_id).first()
+        if not doc:
+            vector_store.rebuild_org_faiss_index(db, org_id)
+            return
+
         doc.embedding_status = "completed"
         db.commit()
-        print(f"Indexed document {doc.file_name} with {len(chunks)} chunks.")
+        print(f"Indexed document {file_name} with {len(chunks)} chunks.")
         try:
             from routes.notifications import create_notification_sync
-            create_notification_sync(db, doc.owner_id, f"Document '{doc.file_name}' indexed ({len(chunks)} chunks).")
+            create_notification_sync(db, owner_id, f"Document '{file_name}' indexed ({len(chunks)} chunks).")
         except Exception:
             pass
     except Exception as e:
@@ -174,13 +197,23 @@ async def upload_file(
     iam.log_audit_sync(db, current_user, "document:create", "document", doc.id, request=request)
 
     # Enqueue background file processing on the persistent task queue
-    await task_queue.enqueue_task(
-        "document_embed",
-        {"document_id": doc.id, "file_path": file_path},
-        document_id=doc.id,
-        organization_id=current_user.organization_id,
-        created_by=current_user.id,
-    )
+    try:
+        await task_queue.enqueue_task(
+            "document_embed",
+            {"document_id": doc.id, "file_path": file_path},
+            document_id=doc.id,
+            organization_id=current_user.organization_id,
+            created_by=current_user.id,
+        )
+    except Exception:
+        db.delete(doc)
+        db.commit()
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+        raise
 
     return doc
 

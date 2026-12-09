@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { parseUtcDate } from '../config.js';
 import { 
   GitBranch, BrainCircuit, FileText, Cpu, HardDrive, CheckCircle2, 
   Clock, ArrowUpRight, Play, Server, Layers
@@ -186,7 +187,7 @@ export function HomeView({ apiFetch, user, setCurrentView, onViewRun }) {
                         </span>
                       </td>
                       <td className="py-3.5 px-4 text-zinc-400">
-                        {new Date(run.started_at).toLocaleString()}
+                        {parseUtcDate(run.started_at).toLocaleString()}
                       </td>
                       <td className="py-3.5 pl-4 text-right">
                         <button 

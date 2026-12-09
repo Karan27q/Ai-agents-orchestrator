@@ -5,6 +5,7 @@ import httpx
 import re
 import datetime
 import threading
+import weakref
 from typing import Dict, Any, List, Optional, Set
 from sqlalchemy.orm import Session
 import os
@@ -18,29 +19,43 @@ import llm_cache
 import error_handler
 import url_safety
 
-# Global HTTP client pool for connection reuse (critical for throughput)
-_http_client: Optional[httpx.AsyncClient] = None
-_client_lock = asyncio.Lock()
+# Per-event-loop HTTP client pool for connection reuse (safe across loops/tests)
+_http_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+_client_lock = threading.Lock()
+
+
+class PermanentWorkflowError(RuntimeError):
+    """Raised when a workflow node fails with a non-retryable error."""
+    is_retryable = False
+
 
 async def get_http_client() -> httpx.AsyncClient:
-    """Get or create a pooled HTTP client for connection reuse."""
-    global _http_client
-
-    async with _client_lock:
-        if _http_client is None or _http_client.is_closed:
-            # Create pooled client with connection limits optimized for throughput
+    """Get or create a pooled HTTP client bound to the current running event loop."""
+    loop = asyncio.get_running_loop()
+    with _client_lock:
+        client = _http_clients.get(loop)
+        if client is None or client.is_closed:
             limits = httpx.Limits(
-                max_connections=100,           # Max concurrent connections
-                max_keepalive_connections=20,  # Reuse connections
-                keepalive_expiry=30.0,        # Keep connections alive for 30s
+                max_connections=100,
+                max_keepalive_connections=20,
+                keepalive_expiry=30.0,
             )
-            _http_client = httpx.AsyncClient(
+            client = httpx.AsyncClient(
                 limits=limits,
-                timeout=httpx.Timeout(30.0, connect=10.0),  # 30s total, 10s connect
-                http2=True,  # Enable HTTP/2 for multiplexing
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                http2=True,
             )
+            _http_clients[loop] = client
+        return client
 
-    return _http_client
+
+async def close_http_clients() -> None:
+    """Close the pooled HTTP client for the current running event loop."""
+    loop = asyncio.get_running_loop()
+    with _client_lock:
+        client = _http_clients.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 _background_tasks: Set[asyncio.Task] = set()
 MAX_DELAY_SECONDS = int(os.getenv("MAX_DELAY_SECONDS", "300"))
@@ -53,6 +68,7 @@ class WorkflowExecutionEngine:
         self.node_outputs: Dict[str, Any] = {}
         self.logs: List[str] = []
         self.log_flush_count = 0
+        self.permanent_failure: bool = False
 
     def log(self, message: str):
         """Log with batch flushing to reduce database writes."""
@@ -77,6 +93,10 @@ class WorkflowExecutionEngine:
                 run.logs = "\n".join(self.logs)
                 self.db.commit()
         except Exception as e:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
             print(f"Error flushing logs: {e}")
 
     def resolve_variables(self, text: str) -> str:
@@ -156,6 +176,7 @@ class WorkflowExecutionEngine:
                         topo_q.append(nxt)
 
             if topo_visited < len(node_map):
+                self.permanent_failure = True
                 self.log("ERROR: Workflow graph contains a cycle. Aborting execution.")
                 run.status = "failed"
                 run.completed_at = datetime.datetime.utcnow()
@@ -193,9 +214,19 @@ class WorkflowExecutionEngine:
                     self.node_outputs[current_id] = output
                     self.log(f"Node '{current_id}' completed. Output: {str(output)[:150]}...")
                 except Exception as e:
+                    if isinstance(e, (ValueError, url_safety.UnsafeURLError)) or getattr(e, "is_retryable", True) is False:
+                        self.permanent_failure = True
+                    try:
+                        self.db.rollback()
+                    except Exception:
+                        pass
                     self.log(f"ERROR executing node '{current_id}': {str(e)}")
-                    run.status = "failed"
-                    run.completed_at = datetime.datetime.utcnow()
+                    run = self.db.query(models.WorkflowRun).filter(
+                        models.WorkflowRun.id == self.run_id
+                    ).first()
+                    if run:
+                        run.status = "failed"
+                        run.completed_at = datetime.datetime.utcnow()
                     self._flush_logs()
                     self.db.commit()
                     await self._notify_owner(workflow, run)
@@ -229,12 +260,22 @@ class WorkflowExecutionEngine:
             await self._notify_owner(workflow, run)
 
         except Exception as e:
+            if isinstance(e, (ValueError, json.JSONDecodeError, KeyError, url_safety.UnsafeURLError)) or getattr(e, "is_retryable", True) is False:
+                self.permanent_failure = True
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
             self.log(f"Critical execution failure: {str(e)}")
-            run.status = "failed"
-            run.completed_at = datetime.datetime.utcnow()
-            self._flush_logs()
-            self.db.commit()
-            await self._notify_owner(run.workflow, run)
+            run = self.db.query(models.WorkflowRun).filter(
+                models.WorkflowRun.id == self.run_id
+            ).first()
+            if run:
+                run.status = "failed"
+                run.completed_at = datetime.datetime.utcnow()
+                self._flush_logs()
+                self.db.commit()
+                await self._notify_owner(run.workflow, run)
 
     async def _notify_owner(self, workflow: Optional[models.Workflow], run: models.WorkflowRun):
         if not workflow or not workflow.created_by:
@@ -301,34 +342,35 @@ class WorkflowExecutionEngine:
                 
                 try:
                     resp_json = response.json()
-                    
-                    # Log error responses with categorization
-                    if response.status_code >= 400:
-                        category, desc = error_handler.categorize_http_error(response.status_code, response.text[:200])
-                        self.log(f"[HTTP {category.value.upper()}] {response.status_code}: {desc}")
-                        return {
-                            "status_code": response.status_code,
-                            "data": resp_json,
-                            "error": {
-                                "category": category.value,
-                                "description": desc,
-                                "is_retryable": category in [
-                                    error_handler.ErrorCategory.TRANSIENT,
-                                    error_handler.ErrorCategory.RATE_LIMITED,
-                                    error_handler.ErrorCategory.TIMEOUT,
-                                ],
-                            }
-                        }
-                    
-                    return {
-                        "status_code": response.status_code,
-                        "data": resp_json
-                    }
+                    body_payload: Dict[str, Any] = {"data": resp_json}
                 except Exception:
+                    body_payload = {"text": response.text[:1000]}
+
+                if response.status_code >= 400:
+                    category, desc = error_handler.categorize_http_error(
+                        response.status_code, response.text[:200]
+                    )
+                    self.log(f"[HTTP {category.value.upper()}] {response.status_code}: {desc}")
                     return {
                         "status_code": response.status_code,
-                        "text": response.text[:1000]  # Limit response size
+                        **body_payload,
+                        "error": {
+                            "category": category.value,
+                            "description": desc,
+                            "is_retryable": category in [
+                                error_handler.ErrorCategory.TRANSIENT,
+                                error_handler.ErrorCategory.RATE_LIMITED,
+                                error_handler.ErrorCategory.TIMEOUT,
+                            ],
+                        },
                     }
+
+                return {
+                    "status_code": response.status_code,
+                    **body_payload,
+                }
+            except url_safety.UnsafeURLError:
+                raise
             except httpx.TimeoutException as e:
                 error_obj = error_handler.WorkflowError(
                     message=f"HTTP request timeout to {url}",
@@ -358,9 +400,14 @@ class WorkflowExecutionEngine:
                 await asyncio.sleep(1.5)
                 return {"text": f"[Mock LLM Response]: {resolved_prompt}"}
 
+            models_to_try = error_handler.get_available_gemini_models()
+            if not models_to_try:
+                raise PermanentWorkflowError("No Gemini models configured.")
+
             # Try models in priority order
             last_error = None
-            for model_name in error_handler.get_available_gemini_models():
+            last_category = None
+            for model_name in models_to_try:
                 try:
                     # Check cache first
                     cached = llm_cache.get(model_name, "", resolved_prompt)
@@ -388,6 +435,7 @@ class WorkflowExecutionEngine:
                 except Exception as e:
                     last_error = e
                     category, description = error_handler.categorize_gemini_error(e)
+                    last_category = category
                     self.log(f"[{category.value.upper()}] {model_name}: {description}")
                     
                     # Stop immediately only on auth or non-model permanent errors;
@@ -403,15 +451,21 @@ class WorkflowExecutionEngine:
             if last_error:
                 error_obj = error_handler.WorkflowError(
                     message="All LLM models failed",
-                    category=error_handler.categorize_gemini_error(last_error)[0],
+                    category=last_category or error_handler.categorize_gemini_error(last_error)[0],
                     original_error=last_error,
                     context={
-                        "attempted_models": error_handler.get_available_gemini_models(),
+                        "attempted_models": models_to_try,
                         "prompt_length": len(resolved_prompt),
                     }
                 )
                 self.log(f"[ERROR] LLM Failed: {json.dumps(error_obj.to_dict(), indent=2)}")
+                if last_category in (
+                    error_handler.ErrorCategory.AUTH_ERROR,
+                    error_handler.ErrorCategory.PERMANENT,
+                ):
+                    raise PermanentWorkflowError(f"LLM node failed: {error_obj.original_error}")
                 raise RuntimeError(f"LLM node failed: {error_obj.original_error}")
+            raise PermanentWorkflowError("LLM node failed without error details.")
             
                 
         elif node_type == "delay":
@@ -439,6 +493,8 @@ class WorkflowExecutionEngine:
                     "status_code": resp.status_code,
                     "text": resp.text[:500]
                 }
+            except url_safety.UnsafeURLError:
+                raise
             except Exception as e:
                 raise RuntimeError(f"Slack post failed: {str(e)}")
                 

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { parseUtcDate } from '../config.js';
 import { 
   LayoutDashboard, GitBranch, Search, FileText, Bell, LogOut, 
   Settings, User, Check, Shield, Database, BrainCircuit
@@ -186,7 +187,7 @@ export function TopNav({ user, notifications, markNotificationsRead, syncStatus 
                         {!notif.is_read && <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0 mt-0.5" />}
                       </div>
                       <span className="text-[9px] text-zinc-600 block mt-1">
-                        {new Date(notif.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
+                        {parseUtcDate(notif.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
                       </span>
                     </div>
                   ))

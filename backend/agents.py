@@ -2,13 +2,26 @@ import os
 import json
 import asyncio
 import threading
+import weakref
 from typing import AsyncGenerator, Callable, List, Dict, Any, Optional
 
 import gemini_client
 import llm_cache
 
 LLM_CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "3"))
-_llm_semaphore = asyncio.Semaphore(LLM_CONCURRENCY)
+_loop_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+_semaphore_lock = threading.Lock()
+
+
+def _get_llm_semaphore() -> asyncio.Semaphore:
+    """Return an asyncio.Semaphore bound to the current running event loop."""
+    loop = asyncio.get_running_loop()
+    with _semaphore_lock:
+        sem = _loop_semaphores.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(LLM_CONCURRENCY)
+            _loop_semaphores[loop] = sem
+        return sem
 
 
 class ResearchAgentOrchestrator:
@@ -37,10 +50,9 @@ class ResearchAgentOrchestrator:
                 result = "## Final Research Report\n\n### 1. Overview\nAI startups in India are growing rapidly [1]...\n\n### References\n[1] NASSCOM Deeptech Report 2025"
             else:
                 result = f"Mock response for prompt: {prompt[:50]}..."
-            llm_cache.set(self.model_name, system_instruction, prompt, result)
             return result
 
-        async with _llm_semaphore:
+        async with _get_llm_semaphore():
             loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(
                 None,
@@ -64,7 +76,6 @@ class ResearchAgentOrchestrator:
 
         if not self.api_available:
             mock = "## Final Research Report\n\n(Mock streamed report content.)"
-            llm_cache.set(self.model_name, system_instruction, prompt, mock)
             for i in range(0, len(mock), 64):
                 yield mock[i : i + 64]
                 await asyncio.sleep(0.02)
@@ -98,7 +109,7 @@ class ResearchAgentOrchestrator:
                         llm_cache.set(self.model_name, system_instruction, prompt, full)
                 loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
 
-        async with _llm_semaphore:
+        async with _get_llm_semaphore():
             threading.Thread(target=producer, daemon=True).start()
             try:
                 while True:

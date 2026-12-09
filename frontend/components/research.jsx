@@ -3,7 +3,7 @@ import {
   BrainCircuit, Send, Play, Terminal, HelpCircle, FileText, 
   CheckCircle, ArrowRight, Clipboard, AlertCircle
 } from 'lucide-react';
-import { API_URL } from '../config.js';
+import { API_URL, parseUtcDate } from '../config.js';
 
 export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user }) {
   const [topic, setTopic] = useState('');
@@ -165,8 +165,12 @@ export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user 
   };
 
   const copyToClipboard = () => {
-    navigator.clipboard.writeText(reportMarkdown || viewingTask?.result || '');
-    alert('Markdown report copied to clipboard!');
+    const text = reportMarkdown || viewingTask?.result || '';
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(() => {
+        alert('Markdown report copied to clipboard!');
+      }).catch(() => {});
+    }
   };
 
   // Escape HTML so model output can never inject markup or scripts.
@@ -182,9 +186,17 @@ export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user 
   const renderMarkdown = (md) => {
     if (!md) return '';
 
-    // Escape first, then add our own trusted markup on top.
-    let html = escapeHtml(md)
-      .replace(/```([\s\S]*?)```/g, '<pre class="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3 my-2 overflow-x-auto font-mono text-[11px] text-indigo-200">$1</pre>')
+    // Escape first, then extract fenced code blocks before running inline/block markdown regexes.
+    const codeBlocks = [];
+    let html = escapeHtml(md).replace(/```([\s\S]*?)```/g, (_, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(
+        `<pre class="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3 my-2 overflow-x-auto font-mono text-[11px] text-indigo-200">${code}</pre>`
+      );
+      return `@@CODE_BLOCK_${idx}@@`;
+    });
+
+    html = html
       .replace(/^### (.*$)/gim, '<h4 class="text-sm font-bold text-white mt-4 mb-2">$1</h4>')
       .replace(/^## (.*$)/gim, '<h3 class="text-base font-extrabold text-white border-b border-zinc-800 pb-2 mt-6 mb-3">$1</h3>')
       .replace(/^# (.*$)/gim, '<h2 class="text-lg font-black text-indigo-400 mt-8 mb-4">$1</h2>');
@@ -200,6 +212,9 @@ export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user 
       .replace(/\n\n/g, '<div class="h-3"></div>')
       .replace(/^\- (.*$)/gim, '<li class="ml-4 list-disc text-zinc-300 mt-1">$1</li>')
       .replace(/^\d+\. (.*$)/gim, '<li class="ml-4 list-decimal text-zinc-300 mt-1">$1</li>');
+
+    // Restore code blocks intact
+    html = html.replace(/@@CODE_BLOCK_(\d+)@@/g, (_, idx) => codeBlocks[Number(idx)] || '');
 
     return <div dangerouslySetInnerHTML={{ __html: html }} className="text-xs leading-relaxed text-zinc-300 space-y-2 select-text" />;
   };
@@ -268,7 +283,7 @@ export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user 
                     >
                       <p className="text-[11px] font-bold text-white truncate">{payload.topic || 'Research Task'}</p>
                       <div className="flex items-center justify-between text-[9px] text-zinc-500">
-                        <span>{new Date(task.created_at).toLocaleDateString()}</span>
+                        <span>{parseUtcDate(task.created_at).toLocaleDateString()}</span>
                         <span className="text-indigo-400 font-bold uppercase">{task.status}</span>
                       </div>
                     </button>

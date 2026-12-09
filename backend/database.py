@@ -1,16 +1,46 @@
 import os
+from urllib.parse import parse_qs, urlparse
 from sqlalchemy import create_engine, event, pool, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 from contextlib import contextmanager
 
+_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+
 DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("SUPABASE_DB_URL")
 if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
-    # SQLAlchemy prefers the modern postgres URL scheme
+    # SQLAlchemy prefers the modern postgresql URL scheme
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-# Fall back to a local SQLite file for development when no hosted DB is configured.
+# Fall back to a local SQLite file in backend/ when no hosted DB is configured.
 if not DATABASE_URL:
-    DATABASE_URL = "sqlite:///./orchestrator.db"
+    _default_sqlite_path = os.path.join(_BACKEND_DIR, "orchestrator.db").replace("\\", "/")
+    DATABASE_URL = f"sqlite:///{_default_sqlite_path}"
+
+
+def _postgres_connect_args(db_url: str) -> dict:
+    """Configure SSL for hosted Postgres (Render external / Supabase) without breaking local/internal DBs."""
+    explicit_ssl = os.getenv("DB_SSLMODE", "").strip()
+    if explicit_ssl:
+        return {"sslmode": explicit_ssl}
+
+    parsed = urlparse(db_url)
+    query_params = parse_qs(parsed.query)
+    if "sslmode" in query_params:
+        return {}
+
+    host = (parsed.hostname or "").lower()
+    if not host or host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".internal"):
+        return {}
+
+    if (
+        host.endswith(".render.com")
+        or host.endswith(".supabase.co")
+        or host.endswith(".supabase.com")
+        or (os.getenv("ENV", "development").lower() != "development" and "." in host)
+    ):
+        return {"sslmode": "require"}
+    return {}
+
 
 # Connection pooling configuration - CRITICAL for throughput
 connect_args = {}
@@ -33,11 +63,13 @@ if DATABASE_URL.startswith("sqlite"):
             "echo_pool": False,
         }
 else:
-    # PostgreSQL/MySQL: Use QueuePool with optimized settings
+    # PostgreSQL/MySQL: Use QueuePool sized safely for Render / Supabase connection limits.
+    if DATABASE_URL.startswith("postgresql"):
+        connect_args = _postgres_connect_args(DATABASE_URL)
     pooling_config = {
-        "pool_size": 20,           # Base connection pool size
-        "max_overflow": 40,        # Additional overflow connections
-        "pool_recycle": 3600,      # Recycle connections after 1 hour
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "5")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "10")),
+        "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "1800")),
         "pool_pre_ping": True,     # Test connections before use
         "echo_pool": False,
     }

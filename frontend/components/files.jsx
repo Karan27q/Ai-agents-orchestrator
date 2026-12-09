@@ -3,7 +3,7 @@ import {
   FileText, UploadCloud, Database, RefreshCw, FileCode, CheckCircle, 
   HelpCircle, Search, AlertCircle, FileSpreadsheet, Eye, Trash2
 } from 'lucide-react';
-import { API_URL } from '../config.js';
+import { API_URL, parseUtcDate } from '../config.js';
 
 export function FilesView({ apiFetch, user }) {
   const [files, setFiles] = useState([]);
@@ -53,12 +53,14 @@ export function FilesView({ apiFetch, user }) {
   }, [files]);
 
   const handleFileUpload = async (e) => {
-    const selectedFiles = e.target.files;
+    const input = e.target;
+    const selectedFiles = input.files;
     if (!selectedFiles || selectedFiles.length === 0) return;
 
     setUploading(true);
     const formData = new FormData();
     formData.append('file', selectedFiles[0]);
+    input.value = '';
 
     try {
       await apiFetch('/files/upload', {
@@ -191,7 +193,7 @@ export function FilesView({ apiFetch, user }) {
                             </span>
                           </td>
                           <td className="py-3.5 px-4 text-zinc-500">
-                            {new Date(file.created_at).toLocaleDateString()}
+                            {parseUtcDate(file.created_at).toLocaleDateString()}
                           </td>
                           <td className="py-3.5 pl-4 text-right">
                             <div className="inline-flex items-center gap-2 justify-end">

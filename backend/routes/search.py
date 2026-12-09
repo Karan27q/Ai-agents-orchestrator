@@ -75,16 +75,18 @@ def global_search(
     if not q or len(q) < 2:
         return {"workflows": [], "documents": [], "semantic_chunks": []}
 
-    # 1. Search Workflows in Org
-    workflows = db.query(models.Workflow).filter(
-        models.Workflow.organization_id == current_user.organization_id,
-        models.Workflow.name.like(f"%{q}%")
-    ).limit(5).all()
+    # 1. Search Workflows in Org (if caller has workflow:read)
+    workflows = []
+    if iam.check_permission_sync(current_user, iam.ResourceType.WORKFLOW, iam.Action.READ, db=db):
+        workflows = db.query(models.Workflow).filter(
+            models.Workflow.organization_id == current_user.organization_id,
+            models.Workflow.name.ilike(f"%{q}%")
+        ).limit(5).all()
 
     # 2. Search Documents in Org
     documents = db.query(models.Document).filter(
         models.Document.organization_id == current_user.organization_id,
-        models.Document.file_name.like(f"%{q}%")
+        models.Document.file_name.ilike(f"%{q}%")
     ).limit(5).all()
 
     # 3. Search Semantic Chunks in Org

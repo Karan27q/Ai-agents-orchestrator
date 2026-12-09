@@ -34,12 +34,19 @@ class WorkflowCreate(BaseModel):
         edges = parsed.get("edges", [])
         if not isinstance(nodes, list) or not isinstance(edges, list):
             raise ValueError("workflow_json 'nodes' and 'edges' must be arrays.")
+        seen_ids = set()
         for node in nodes:
             if not isinstance(node, dict) or not node.get("id"):
                 raise ValueError("Each node in workflow_json must be an object with an 'id'.")
+            node_id = node["id"]
+            if node_id in seen_ids:
+                raise ValueError(f"Duplicate node id '{node_id}' in workflow_json.")
+            seen_ids.add(node_id)
         for edge in edges:
             if not isinstance(edge, dict) or not edge.get("source") or not edge.get("target"):
                 raise ValueError("Each edge in workflow_json must be an object with 'source' and 'target'.")
+            if edge["source"] not in seen_ids or edge["target"] not in seen_ids:
+                raise ValueError("Each edge 'source' and 'target' must reference an existing node id.")
         return value
 
 class WorkflowResponse(BaseModel):

@@ -17,7 +17,8 @@ import task_queue
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 
-@router.get("/")
+@router.get("")
+@router.get("/", include_in_schema=False)
 def list_tasks(
     status: Optional[str] = Query(None, description="Filter by status"),
     limit: int = Query(50, ge=1, le=500),
