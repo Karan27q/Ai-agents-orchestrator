@@ -1,9 +1,9 @@
-import hashlib
 import os
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+from sqlalchemy import text
 from sqlalchemy.orm import Session, joinedload
 
 try:
@@ -13,10 +13,10 @@ except ImportError:
     faiss = None
     HAS_FAISS = False
 
-import gemini_client
+import embeddings
 import models
 
-EMBED_DIM = gemini_client.EMBED_DIM
+EMBED_DIM = embeddings.EMBED_DIM
 
 _index_lock = threading.RLock()
 # Per-organization FAISS indexes so one tenant's corpus cannot crowd out another's.
@@ -24,14 +24,8 @@ _org_indexes: Dict[Optional[int], Tuple[object, List[int]]] = {}
 _index_warmed = False
 
 
-def _mock_embedding(text: str) -> np.ndarray:
-    # Use deterministic SHA-256 instead of Python's per-process randomized hash().
-    digest = hashlib.sha256(text.encode("utf-8", errors="ignore")).digest()
-    seed = int.from_bytes(digest[:4], "big")
-    state = np.random.RandomState(seed)
-    vec = state.randn(EMBED_DIM)
-    norm = np.linalg.norm(vec)
-    return (vec / norm if norm > 0 else vec).astype(np.float32)
+def _mock_embedding(text_value: str) -> np.ndarray:
+    return embeddings.mock_embedding(text_value)
 
 
 def _chunk_to_vec(embedding) -> np.ndarray:
@@ -40,42 +34,14 @@ def _chunk_to_vec(embedding) -> np.ndarray:
     return np.array(embedding, dtype=np.float32)
 
 
-def get_embedding(text: str) -> np.ndarray:
-  embeddings = get_embeddings_batch([text], task_type="RETRIEVAL_QUERY")
-  return embeddings[0] if embeddings else _mock_embedding(text)
+def get_embedding(text_value: str) -> np.ndarray:
+    return embeddings.get_embedding(text_value)
 
 
 def get_embeddings_batch(
     texts: List[str], task_type: str = "RETRIEVAL_DOCUMENT"
 ) -> List[np.ndarray]:
-    if not texts:
-        return []
-
-    if not gemini_client.is_configured():
-        allow_mock = os.getenv("ALLOW_MOCK_EMBEDDINGS")
-        if allow_mock is None:
-            allow_mock = "true" if os.getenv("ENV", "development").lower() == "development" else "false"
-        if allow_mock.strip().lower() in {"1", "true", "yes"}:
-            return [_mock_embedding(t) for t in texts]
-        raise RuntimeError("GEMINI_API_KEY is not configured and mock embeddings are disabled.")
-
-    last_error: Optional[Exception] = None
-    for model_name in gemini_client.get_available_embed_models():
-        try:
-            vectors = gemini_client.embed_texts(
-                texts, model=model_name, task_type=task_type, dimensions=EMBED_DIM
-            )
-            return [np.array(v, dtype=np.float32) for v in vectors]
-        except Exception as exc:
-            last_error = exc
-            status_code = getattr(exc, "status_code", None)
-            err_lower = str(exc).lower()
-            if status_code == 404 or "not found" in err_lower or "not supported" in err_lower:
-                continue
-            raise
-
-    assert last_error is not None
-    raise last_error
+    return embeddings.get_embeddings_batch(texts, task_type=task_type)
 
 
 def reset_faiss_index():
@@ -133,9 +99,26 @@ def _add_to_faiss_index(
         id_map.extend(chunk_ids)
 
 
+def ensure_pgvector_hnsw_index(db_engine) -> bool:
+    """Idempotently create an HNSW cosine index on document_chunks.embedding for Postgres."""
+    if db_engine is None or db_engine.dialect.name != "postgresql":
+        return False
+    with db_engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS document_chunks_embedding_hnsw "
+                "ON document_chunks USING hnsw (embedding vector_cosine_ops) "
+                "WITH (m = 16, ef_construction = 64)"
+            )
+        )
+    return True
+
+
 def warm_faiss_index(db: Session):
-    """Build per-organization FAISS indexes from existing chunks on startup."""
+    """Build per-organization FAISS indexes from existing chunks on startup (SQLite only)."""
     if not HAS_FAISS:
+        return
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
         return
     global _index_warmed
     with _index_lock:
@@ -337,3 +320,81 @@ def search_semantic(
         return _search_faiss(db, query_vec, limit, document_id, organization_id)
 
     return _search_bruteforce(db, query_vec, limit, document_id, organization_id)
+
+
+def retrieve_context(
+    db: Session,
+    query: str,
+    org_id: Optional[int],
+    k: int = 5,
+    document_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Retrieve top-k relevant document chunks strictly scoped to ``org_id``.
+
+    Fails closed (returns []) when ``org_id`` is missing, query is blank, or
+    the organization has no indexed chunks.
+    """
+    if org_id is None or not query or not query.strip() or k <= 0:
+        return []
+
+    has_chunks_q = (
+        db.query(models.DocumentChunk.id)
+        .join(models.Document, models.DocumentChunk.document_id == models.Document.id)
+        .filter(models.Document.organization_id == org_id)
+    )
+    if document_id is not None:
+        has_chunks_q = has_chunks_q.filter(models.DocumentChunk.document_id == document_id)
+    if has_chunks_q.first() is None:
+        return []
+
+    results = search_semantic(
+        db,
+        query.strip(),
+        limit=k,
+        document_id=document_id,
+        organization_id=org_id,
+    )
+    contexts: List[Dict[str, Any]] = []
+    for chunk, similarity in results:
+        file_name = (
+            chunk.document.file_name
+            if getattr(chunk, "document", None) is not None
+            else f"Document #{chunk.document_id}"
+        )
+        contexts.append(
+            {
+                "document_id": chunk.document_id,
+                "file_name": file_name,
+                "chunk_id": chunk.id,
+                "chunk_text": chunk.chunk_text,
+                "similarity": round(float(similarity), 4),
+            }
+        )
+    return contexts
+
+
+def format_rag_context(
+    contexts: List[Dict[str, Any]],
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Format retrieved chunks into a prompt context block and structured sources list."""
+    if not contexts:
+        return "", []
+
+    passages: List[str] = []
+    sources: List[Dict[str, Any]] = []
+    for idx, ctx in enumerate(contexts, start=1):
+        file_name = ctx.get("file_name") or f"Document #{ctx.get('document_id')}"
+        similarity = float(ctx.get("similarity", 0.0))
+        passages.append(
+            f"[Source {idx}: {file_name} (similarity: {similarity:.2f})]\n{ctx.get('chunk_text', '')}"
+        )
+        sources.append(
+            {
+                "document_id": ctx.get("document_id"),
+                "file_name": file_name,
+                "chunk_id": ctx.get("chunk_id"),
+                "similarity": round(similarity, 4),
+            }
+        )
+    return "\n\n".join(passages), sources

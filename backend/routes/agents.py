@@ -56,13 +56,25 @@ async def start_research(
     iam.log_audit_sync(db, current_user, "agent_task:create", "agent_task", task.id, request=request)
 
     async def event_generator():
+        from database import SessionLocal
+        from routes.notifications import create_notification
+
         final_report = ""
+        final_sources = []
         final_status = "completed"
         error_result = None
         try:
-            async for event in orchestrator.run_research_flow(req.topic):
-                if event.get("type") == "completed":
+            async for event in orchestrator.run_research_flow(
+                req.topic,
+                organization_id=current_user.organization_id,
+                db_session_factory=SessionLocal,
+            ):
+                if event.get("type") == "sources":
+                    final_sources = event.get("sources") or []
+                elif event.get("type") == "completed":
                     final_report = event.get("report", "")
+                    if event.get("sources"):
+                        final_sources = event["sources"]
                 yield f"data: {json.dumps(event)}\n\n"
         except Exception as e:
             final_status = "failed"
@@ -73,13 +85,18 @@ async def start_research(
             error_result = "Stream closed before completion"
             raise
         finally:
-            from database import SessionLocal
-            from routes.notifications import create_notification
             with SessionLocal() as db_session:
                 db_task = db_session.query(models.AgentTask).filter(models.AgentTask.id == task.id).first()
                 if db_task:
                     db_task.status = final_status
                     db_task.result = final_report if final_status == "completed" else error_result
+                    if final_sources:
+                        try:
+                            payload_data = json.loads(db_task.payload or "{}")
+                        except Exception:
+                            payload_data = {"topic": req.topic, "user_id": current_user.id}
+                        payload_data["sources"] = final_sources
+                        db_task.payload = json.dumps(payload_data)
                     db_session.commit()
                 if final_status in ("completed", "failed"):
                     try:

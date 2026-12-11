@@ -28,10 +28,11 @@ except ImportError:
     except ImportError:
         HAS_GZIP = False
 
-from database import engine, Base, ensure_schema_columns
+from database import engine, Base, ensure_schema_columns, validate_postgres_pgvector
 from rate_limiter import limiter
 from task_queue import start_queue_workers, stop_queue_workers
 from routes import auth, workflows, agents, files, search, notifications, ws, observability, tasks, iam
+import vector_store
 from sqlalchemy import text
 
 
@@ -55,6 +56,10 @@ def _postgres_schema_ready() -> bool:
                     "  SELECT 1 FROM information_schema.columns "
                     "  WHERE table_schema = 'public' AND table_name = 'documents' "
                     "  AND column_name = 'error_message'"
+                    ") AND EXISTS ("
+                    "  SELECT 1 FROM pg_indexes "
+                    "  WHERE schemaname = 'public' AND tablename = 'document_chunks' "
+                    "  AND indexname = 'document_chunks_embedding_hnsw'"
                     ")"
                 ),
                 {"names": expected_tables, "expected_count": len(expected_tables)},
@@ -93,6 +98,10 @@ async def lifespan(app: FastAPI):
 
         if engine.dialect.name == "postgresql":
             try:
+                vector_store.ensure_pgvector_hnsw_index(engine)
+            except Exception as exc:
+                print(f"[DB] Warning: could not create HNSW index on document_chunks: {exc}")
+            try:
                 with engine.begin() as conn:
                     for table_name in Base.metadata.tables.keys():
                         conn.execute(
@@ -101,13 +110,19 @@ async def lifespan(app: FastAPI):
             except Exception as exc:
                 print(f"[DB] Note: could not enable RLS on public tables: {exc}")
 
+    if engine.dialect.name == "postgresql":
+        try:
+            validate_postgres_pgvector(engine)
+        except Exception as exc:
+            print(f"[DB] Error validating Postgres/pgvector setup: {exc}")
+            raise
+
     # Start persistent task queue workers
     await start_queue_workers()
 
     # Warm up FAISS vector index for SQLite deployments (Postgres uses pgvector directly)
     if engine.dialect.name != "postgresql":
         from database import SessionLocal
-        import vector_store
         db = SessionLocal()
         try:
             vector_store.warm_faiss_index(db)

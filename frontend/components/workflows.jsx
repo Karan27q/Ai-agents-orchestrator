@@ -227,7 +227,7 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
         break;
       case 'llm_prompt':
         label = 'Gemini LLM Prompt';
-        defaultData = { prompt: 'Summarise the following: {{node_trigger.payload}}' };
+        defaultData = { prompt: 'Summarise the following: {{node_trigger.payload}}', use_rag: true };
         break;
       case 'delay':
         label = 'Delay';
@@ -294,6 +294,21 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
       return JSON.stringify(JSON.parse(rawResults), null, 2);
     } catch {
       return String(rawResults);
+    }
+  };
+
+  const extractRunSources = (rawResults) => {
+    try {
+      const parsed = JSON.parse(rawResults);
+      const list = [];
+      for (const nodeVal of Object.values(parsed || {})) {
+        if (nodeVal && Array.isArray(nodeVal.sources)) {
+          list.push(...nodeVal.sources);
+        }
+      }
+      return list;
+    } catch {
+      return [];
     }
   };
 
@@ -613,15 +628,26 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
                 )}
 
                 {selectedNode.type === 'llm_prompt' && (
-                  <div>
-                    <label className="block text-[10px] text-zinc-500 font-semibold uppercase mb-1">Prompt Template</label>
-                    <textarea 
-                      rows="6" 
-                      value={selectedNode.data.prompt} 
-                      onChange={e => updateNodeData('prompt', e.target.value)}
-                      placeholder="Enter prompt. You can use {{node_id.output}} to reference variables."
-                      className="w-full bg-zinc-900 border border-zinc-800 rounded p-2 text-white leading-relaxed"
-                    />
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-[10px] text-zinc-500 font-semibold uppercase mb-1">Prompt Template</label>
+                      <textarea 
+                        rows="6" 
+                        value={selectedNode.data.prompt} 
+                        onChange={e => updateNodeData('prompt', e.target.value)}
+                        placeholder="Enter prompt. You can use {{node_id.output}} to reference variables."
+                        className="w-full bg-zinc-900 border border-zinc-800 rounded p-2 text-white leading-relaxed"
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={selectedNode.data.use_rag !== false}
+                        onChange={e => updateNodeData('use_rag', e.target.checked)}
+                        className="rounded border-zinc-700 bg-zinc-900 text-indigo-500 focus:ring-0"
+                      />
+                      <span>Use Organization Knowledge Base (RAG)</span>
+                    </label>
                   </div>
                 )}
 
@@ -867,11 +893,33 @@ export function WorkflowsView({ apiFetch, user, initialRunId, onClearInitialRun 
             
             {/* Run Output (JSON Results if completed) */}
             {activeRun.status === 'completed' && activeRun.results && (
-              <div className="p-4 border-t border-zinc-800 bg-zinc-900/40">
-                <h4 className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">Final Output Variables</h4>
-                <pre className="bg-zinc-950/60 p-3 rounded-lg border border-zinc-800 text-[10px] text-indigo-300 overflow-x-auto font-mono max-h-24">
-                  {formatRunResults(activeRun.results)}
-                </pre>
+              <div className="p-4 border-t border-zinc-800 bg-zinc-900/40 space-y-2">
+                {extractRunSources(activeRun.results).length > 0 && (
+                  <div>
+                    <h4 className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider mb-1.5">RAG Sources</h4>
+                    <div className="flex flex-wrap gap-1.5">
+                      {extractRunSources(activeRun.results).map((src, idx) => (
+                        <span
+                          key={`${src.document_id}-${src.chunk_id || idx}`}
+                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-[10px] text-indigo-300"
+                        >
+                          <span className="truncate max-w-[160px]">{src.file_name}</span>
+                          {typeof src.similarity === 'number' && (
+                            <span className="text-indigo-400/80 font-mono">
+                              {Math.round(src.similarity * 100)}%
+                            </span>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div>
+                  <h4 className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">Final Output Variables</h4>
+                  <pre className="bg-zinc-950/60 p-3 rounded-lg border border-zinc-800 text-[10px] text-indigo-300 overflow-x-auto font-mono max-h-24">
+                    {formatRunResults(activeRun.results)}
+                  </pre>
+                </div>
               </div>
             )}
           </div>

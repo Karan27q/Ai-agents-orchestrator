@@ -7,6 +7,7 @@ from typing import AsyncGenerator, Callable, List, Dict, Any, Optional
 
 import gemini_client
 import llm_fallback
+import vector_store
 
 LLM_CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "3"))
 _loop_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
@@ -103,10 +104,31 @@ class ResearchAgentOrchestrator:
             finally:
                 stop_event.set()
 
+    def _retrieve_org_context(
+        self,
+        topic: str,
+        organization_id: Optional[int],
+        db: Any = None,
+        db_session_factory: Any = None,
+        rag_k: int = 5,
+    ):
+        if organization_id is None or (db is None and db_session_factory is None):
+            return "", []
+        if db is not None:
+            contexts = vector_store.retrieve_context(db, topic, organization_id, k=rag_k)
+            return vector_store.format_rag_context(contexts)
+        with db_session_factory() as session:
+            contexts = vector_store.retrieve_context(session, topic, organization_id, k=rag_k)
+            return vector_store.format_rag_context(contexts)
+
     async def run_research_flow(
         self,
         topic: str,
         status_callback: Callable[[str, str], Any] = None,
+        organization_id: Optional[int] = None,
+        db: Any = None,
+        db_session_factory: Any = None,
+        rag_k: int = 5,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         async def send_status(agent: str, msg: str, data: Any = None):
             if status_callback:
@@ -115,6 +137,23 @@ class ResearchAgentOrchestrator:
                 else:
                     status_callback(agent, msg)
             yield {"type": "status", "agent": agent, "message": msg, "data": data}
+
+        # 0. MULTI-TENANT RAG RETRIEVAL
+        rag_context_text, sources = self._retrieve_org_context(
+            topic,
+            organization_id=organization_id,
+            db=db,
+            db_session_factory=db_session_factory,
+            rag_k=rag_k,
+        )
+        if sources:
+            async for item in send_status(
+                "Knowledge Base",
+                f"Retrieved {len(sources)} relevant passage(s) from organization documents.",
+                {"sources": sources},
+            ):
+                yield item
+            yield {"type": "sources", "sources": sources}
 
         # 1. PLANNER
         async for item in send_status("Planner Agent", f"Creating research outline for: '{topic}'"):
@@ -157,8 +196,14 @@ class ResearchAgentOrchestrator:
             yield item
 
         async def research_section(index: int, section: str):
+            prompt = f"Research Topic: {topic}\nSection: {section}"
+            if rag_context_text:
+                prompt += (
+                    "\n\nOrganization Knowledge Base Context (cite as [Source N] where applicable):\n"
+                    f"{rag_context_text}"
+                )
             notes = await self._call_llm(
-                f"Research Topic: {topic}\nSection: {section}",
+                prompt,
                 system_instruction=research_instruction,
             )
             return index, section, notes
@@ -215,11 +260,13 @@ class ResearchAgentOrchestrator:
         writer_instruction = (
             "You are a Writer Agent. Write a professional, comprehensive, well-structured markdown report "
             "using the gathered notes and address the Critic's feedback. "
-            "Include inline citations (e.g. [1], [2]) and a References section at the end."
+            "Include inline citations (e.g. [1], [2] or [Source 1]) and a References section at the end."
         )
         writer_prompt = (
             f"Topic: {topic}\n\nNotes:\n{combined_notes}\n\nCritic Feedback:\n{criticism}"
         )
+        if rag_context_text:
+            writer_prompt += f"\n\nRetrieved Organization Sources:\n{rag_context_text}"
 
         final_parts: List[str] = []
         async for token in self._stream_llm(writer_prompt, system_instruction=writer_instruction):
@@ -230,4 +277,4 @@ class ResearchAgentOrchestrator:
         async for item in send_status("Writer Agent", "Report finalized with full citations."):
             yield item
 
-        yield {"type": "completed", "report": final_report}
+        yield {"type": "completed", "report": final_report, "sources": sources}

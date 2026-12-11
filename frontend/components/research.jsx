@@ -11,6 +11,7 @@ export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user 
   const [agentLogs, setAgentLogs] = useState([]);
   const [activeAgent, setActiveAgent] = useState('');
   const [reportMarkdown, setReportMarkdown] = useState('');
+  const [sources, setSources] = useState([]);
   const [pastTasks, setPastTasks] = useState([]);
   const [viewingTask, setViewingTask] = useState(null);
 
@@ -43,6 +44,7 @@ export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user 
     setAgentLogs([]);
     setActiveAgent('Planner Agent');
     setReportMarkdown('');
+    setSources([]);
     setViewingTask(null);
 
     try {
@@ -126,6 +128,10 @@ export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user 
                   message: event.message,
                   timestamp: new Date().toLocaleTimeString()
                 }]);
+              } else if (event.type === 'sources') {
+                setSources(event.sources || []);
+              } else if (event.type === 'completed') {
+                if (event.sources) setSources(event.sources);
               } else if (event.type === 'token') {
                 setReportMarkdown(prev => prev + event.content);
               } else if (event.type === 'error') {
@@ -278,6 +284,7 @@ export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user 
                       onClick={() => {
                         setViewingTask(task);
                         setReportMarkdown('');
+                        setSources(Array.isArray(payload.sources) ? payload.sources : []);
                       }}
                       className="w-full text-left p-2.5 bg-zinc-950/20 hover:bg-zinc-800/40 rounded-xl border border-zinc-800/50 flex flex-col gap-1 transition-all"
                     >
@@ -352,6 +359,28 @@ export function ResearchView({ apiFetch, refreshAccessToken, handleLogout, user 
             </div>
 
             <div className="flex-1 overflow-y-auto pr-2">
+              {sources.length > 0 && (
+                <div className="mb-3 pb-3 border-b border-zinc-800/60">
+                  <p className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider mb-1.5">Sources</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {sources.map((src, idx) => (
+                      <span
+                        key={`${src.document_id}-${src.chunk_id || idx}`}
+                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-[10px] text-indigo-300"
+                        title={`Similarity: ${Math.round((src.similarity || 0) * 100)}%`}
+                      >
+                        <FileText className="w-3 h-3 shrink-0" />
+                        <span className="truncate max-w-[160px]">{src.file_name}</span>
+                        {typeof src.similarity === 'number' && (
+                          <span className="text-indigo-400/80 font-mono">
+                            {Math.round(src.similarity * 100)}%
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
               {reportMarkdown ? (
                 renderMarkdown(reportMarkdown)
               ) : viewingTask?.result ? (

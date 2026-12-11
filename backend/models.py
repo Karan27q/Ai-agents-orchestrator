@@ -2,7 +2,7 @@ import datetime
 from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Text, LargeBinary, Index
 from sqlalchemy.orm import relationship
 from database import Base, DATABASE_URL
-from gemini_client import EMBED_DIM
+from embeddings import EMBED_DIM
 
 if DATABASE_URL.startswith("sqlite"):
     EMBEDDING_TYPE = LargeBinary

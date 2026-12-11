@@ -241,6 +241,24 @@ def ensure_schema_columns():
             conn.execute(text("ALTER TABLE queue_tasks ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMP"))
 
 
+def validate_postgres_pgvector(db_engine=None) -> bool:
+    """Verify Postgres connectivity and confirm the pgvector extension is installed."""
+    target_engine = db_engine or engine
+    if target_engine.dialect.name != "postgresql":
+        return True
+    with target_engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+        has_vector = conn.execute(
+            text("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector')")
+        ).scalar()
+        if not has_vector:
+            raise RuntimeError(
+                "PostgreSQL 'vector' extension (pgvector) is not installed. "
+                "Run 'CREATE EXTENSION IF NOT EXISTS vector;' in the Supabase SQL Editor."
+            )
+    return True
+
+
 SessionLocal = sessionmaker(
     autocommit=False,
     autoflush=False,

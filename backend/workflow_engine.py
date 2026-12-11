@@ -18,6 +18,7 @@ import models
 import error_handler
 import llm_fallback
 import url_safety
+import vector_store
 
 # Per-event-loop HTTP client pool for connection reuse (safe across loops/tests)
 _http_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
@@ -65,6 +66,7 @@ class WorkflowExecutionEngine:
     def __init__(self, db: Session, run_id: int):
         self.db = db
         self.run_id = run_id
+        self.organization_id: Optional[int] = None
         self.node_outputs: Dict[str, Any] = {}
         self.logs: List[str] = []
         self.log_flush_count = 0
@@ -143,6 +145,7 @@ class WorkflowExecutionEngine:
 
         try:
             workflow = run.workflow
+            self.organization_id = getattr(workflow, "organization_id", None)
             workflow_data = json.loads(workflow.workflow_json)
             
             nodes = workflow_data.get("nodes", [])
@@ -391,14 +394,47 @@ class WorkflowExecutionEngine:
         elif node_type == "llm_prompt":
             prompt_template = node_data.get("prompt", "")
             resolved_prompt = self.resolve_variables(prompt_template)
-            
+
+            use_rag_raw = node_data.get("use_rag", True)
+            use_rag = use_rag_raw if isinstance(use_rag_raw, bool) else str(use_rag_raw).strip().lower() not in {"0", "false", "no"}
+            sources: List[Dict[str, Any]] = []
+            system_instruction = ""
+
+            if use_rag and self.organization_id is not None:
+                rag_query = self.resolve_variables(node_data.get("rag_query", "")).strip() or resolved_prompt
+                try:
+                    rag_top_k = max(1, min(int(node_data.get("rag_top_k", 5)), 20))
+                except (TypeError, ValueError):
+                    rag_top_k = 5
+                rag_doc_id = node_data.get("document_id")
+                try:
+                    rag_doc_id = int(rag_doc_id) if rag_doc_id is not None else None
+                except (TypeError, ValueError):
+                    rag_doc_id = None
+
+                contexts = vector_store.retrieve_context(
+                    self.db,
+                    rag_query,
+                    self.organization_id,
+                    k=rag_top_k,
+                    document_id=rag_doc_id,
+                )
+                context_text, sources = vector_store.format_rag_context(contexts)
+                if context_text:
+                    self.log(f"Retrieved {len(sources)} RAG source(s) for organization {self.organization_id}.")
+                    system_instruction = (
+                        "Use the following retrieved organization documents as grounded context when answering. "
+                        "Cite relevant sources by filename using [Source N].\n\n"
+                        f"{context_text}"
+                    )
+
             self.log(f"Executing LLM prompt: {resolved_prompt[:100]}...")
             
             gemini_key = os.getenv("GEMINI_API_KEY") or None
             if not gemini_key and not llm_fallback.is_backup_configured():
                 self.log("[INFO] No LLM provider configured, using mock response")
                 await asyncio.sleep(1.5)
-                return {"text": f"[Mock LLM Response]: {resolved_prompt}"}
+                return {"text": f"[Mock LLM Response]: {resolved_prompt}", "sources": sources}
 
             try:
                 loop = asyncio.get_running_loop()
@@ -407,11 +443,12 @@ class WorkflowExecutionEngine:
                     partial(
                         llm_fallback.generate_with_fallback,
                         resolved_prompt,
+                        system_instruction=system_instruction,
                         gemini_api_key=gemini_key,
                         log_fn=self.log,
                     ),
                 )
-                return {"text": text, "provider": provider_used}
+                return {"text": text, "provider": provider_used, "sources": sources}
             except Exception as last_error:
                 last_category = getattr(
                     last_error,
