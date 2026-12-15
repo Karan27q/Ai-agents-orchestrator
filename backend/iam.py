@@ -174,7 +174,11 @@ def check_permission_sync(
             if not resource_perm.expires_at or datetime.utcnow() <= resource_perm.expires_at:
                 return True
 
-    # Fall back to role-based permissions
+    # Fall back to DB-backed role permissions when seeded, else DEFAULT_ROLE_PERMISSIONS
+    db_perms = _get_db_role_permissions(db, user.role)
+    if db_perms is not None:
+        return (resource_type.value, action.value) in db_perms
+
     role_permissions = DEFAULT_ROLE_PERMISSIONS.get(user.role, [])
     for resource, action_name in role_permissions:
         if resource == resource_type.value and action_name == action.value:
@@ -385,9 +389,57 @@ async def log_audit(
     log_audit_sync(db, user, action, resource_type, resource_id, status, details, request)
 
 
+def _get_db_role_permissions(db: Session, role_name: str) -> Optional[List[tuple]]:
+    """Return (resource, action) pairs from Role/Permission tables if roles are seeded."""
+    if not db or not role_name:
+        return None
+    role_obj = db.query(models.Role).filter(models.Role.name == role_name).first()
+    if role_obj is None:
+        return None
+    return [(p.resource, p.action) for p in role_obj.permissions]
+
+
+def seed_default_rbac(db: Session) -> None:
+    """Idempotently seed Role, Permission, and RolePermission rows from DEFAULT_ROLE_PERMISSIONS."""
+    perm_cache: dict = {
+        (p.resource, p.action): p
+        for p in db.query(models.Permission).all()
+    }
+    role_cache: dict = {
+        r.name: r
+        for r in db.query(models.Role).all()
+    }
+    changed = False
+    for role_name, pairs in DEFAULT_ROLE_PERMISSIONS.items():
+        role_obj = role_cache.get(role_name)
+        if role_obj is None:
+            role_obj = models.Role(name=role_name, description=f"Built-in {role_name} role")
+            db.add(role_obj)
+            db.flush()
+            role_cache[role_name] = role_obj
+            changed = True
+
+        existing_pairs = {(p.resource, p.action) for p in role_obj.permissions}
+        for resource, action in pairs:
+            perm_obj = perm_cache.get((resource, action))
+            if perm_obj is None:
+                perm_obj = models.Permission(resource=resource, action=action)
+                db.add(perm_obj)
+                db.flush()
+                perm_cache[(resource, action)] = perm_obj
+                changed = True
+            if (resource, action) not in existing_pairs:
+                role_obj.permissions.append(perm_obj)
+                existing_pairs.add((resource, action))
+                changed = True
+    if changed:
+        db.commit()
+
+
 def get_user_role_permissions(db: Session, user: models.User) -> List[str]:
     """Get all permissions for a user based on their role."""
-    role_permissions = DEFAULT_ROLE_PERMISSIONS.get(user.role, [])
+    db_perms = _get_db_role_permissions(db, user.role)
+    role_permissions = db_perms if db_perms is not None else DEFAULT_ROLE_PERMISSIONS.get(user.role, [])
     return [f"{resource}:{action}" for resource, action in role_permissions]
 
 
@@ -398,7 +450,8 @@ def can_user_perform_action(
     action: str,
 ) -> bool:
     """Check if user can perform action (simple string-based check)."""
-    role_permissions = DEFAULT_ROLE_PERMISSIONS.get(user.role, [])
+    db_perms = _get_db_role_permissions(db, user.role)
+    role_permissions = db_perms if db_perms is not None else DEFAULT_ROLE_PERMISSIONS.get(user.role, [])
     return (resource_type, action) in role_permissions
 
 

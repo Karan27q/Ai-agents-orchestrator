@@ -86,7 +86,7 @@ class PersistentTaskQueue:
         Returns: task_id (for monitoring)
         """
         if webhook_url:
-            url_safety.validate_outbound_url(webhook_url)
+            await url_safety.async_validate_outbound_url(webhook_url)
 
         def _insert() -> int:
             db = SessionLocal()
@@ -124,7 +124,7 @@ class PersistentTaskQueue:
     ) -> bool:
         """Send webhook notification for task progress/completion."""
         try:
-            url_safety.validate_outbound_url(webhook_url)
+            await url_safety.async_validate_outbound_url(webhook_url)
             client = await self.get_http_client()
             payload = {
                 "event": event_type,
@@ -296,7 +296,8 @@ class PersistentTaskQueue:
             db = SessionLocal()
             try:
                 now = datetime.utcnow()
-                candidate = (
+                is_postgres = db.bind is not None and db.bind.dialect.name == "postgresql"
+                query = (
                     db.query(models.QueueTask)
                     .filter(
                         or_(
@@ -311,8 +312,10 @@ class PersistentTaskQueue:
                         )
                     )
                     .order_by(models.QueueTask.created_at)
-                    .first()
                 )
+                if is_postgres:
+                    query = query.with_for_update(skip_locked=True)
+                candidate = query.first()
                 if not candidate:
                     return None
 
@@ -335,7 +338,7 @@ class PersistentTaskQueue:
                 db.commit()
 
                 if not claimed:
-                    return None
+                    return {"_race": True}
 
                 return {
                     "id": task_id,
@@ -402,6 +405,9 @@ class PersistentTaskQueue:
         while True:
             try:
                 claimed = await self._claim_next_task()
+                if claimed and claimed.get("_race"):
+                    # Lost a claim race; retry immediately without sleeping POLL_INTERVAL_SECONDS
+                    continue
                 if not claimed:
                     if wake_event is not None:
                         wake_event.clear()

@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 import os
 from dotenv import load_dotenv
@@ -28,101 +29,68 @@ except ImportError:
     except ImportError:
         HAS_GZIP = False
 
-from database import engine, Base, ensure_schema_columns, validate_postgres_pgvector
+from database import engine, Base, SessionLocal, validate_postgres_pgvector
 from rate_limiter import limiter
 from task_queue import start_queue_workers, stop_queue_workers
-from routes import auth, workflows, agents, files, search, notifications, ws, observability, tasks, iam
+from routes import auth, workflows, agents, files, search, notifications, ws, observability, tasks, iam as iam_routes
+import iam as iam_core
+import migrations
 import vector_store
+from ws_manager import manager as ws_manager
 from sqlalchemy import text
-
-
-def _postgres_schema_ready() -> bool:
-    """Single-connection check so warm-DB cold starts skip ~20 redundant DDL round-trips."""
-    if os.getenv("FORCE_SCHEMA_SYNC", "").strip().lower() in {"1", "true", "yes"}:
-        return False
-    expected_tables = list(Base.metadata.tables.keys())
-    try:
-        with engine.connect() as conn:
-            ready = conn.execute(
-                text(
-                    "SELECT ("
-                    "  (SELECT COUNT(*) FROM information_schema.tables "
-                    "   WHERE table_schema = 'public' AND table_name = ANY(:names)) = :expected_count"
-                    ") AND EXISTS ("
-                    "  SELECT 1 FROM information_schema.columns "
-                    "  WHERE table_schema = 'public' AND table_name = 'queue_tasks' "
-                    "  AND column_name = 'next_retry_at'"
-                    ") AND EXISTS ("
-                    "  SELECT 1 FROM information_schema.columns "
-                    "  WHERE table_schema = 'public' AND table_name = 'documents' "
-                    "  AND column_name = 'error_message'"
-                    ") AND EXISTS ("
-                    "  SELECT 1 FROM pg_indexes "
-                    "  WHERE schemaname = 'public' AND tablename = 'document_chunks' "
-                    "  AND indexname = 'document_chunks_embedding_hnsw'"
-                    ")"
-                ),
-                {"names": expected_tables, "expected_count": len(expected_tables)},
-            ).scalar()
-            return bool(ready)
-    except Exception:
-        return False
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    skip_ddl = engine.dialect.name == "postgresql" and _postgres_schema_ready()
-    if not skip_ddl:
-        # Ensure pgvector extension exists on Postgres deployments before creating Vector columns.
-        # Prefer Supabase's `extensions` schema when present to avoid `Extension in Public` warnings.
-        if engine.dialect.name == "postgresql":
-            try:
-                with engine.begin() as conn:
-                    has_ext_schema = conn.execute(
-                        text("SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = 'extensions')")
-                    ).scalar()
-                    if has_ext_schema:
-                        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions"))
-                    else:
-                        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            except Exception as exc:
-                print(
-                    f"[DB] Warning: could not ensure pgvector extension ({exc}). "
-                    "If startup fails with 'type \"vector\" does not exist', run "
-                    "'CREATE EXTENSION IF NOT EXISTS vector;' in your database SQL editor."
-                )
+    ws_manager.set_event_loop(asyncio.get_running_loop())
 
-        # Ensure database tables and additive columns exist at startup rather than at import time
-        Base.metadata.create_all(bind=engine)
-        ensure_schema_columns()
+    # Ensure pgvector extension exists on Postgres deployments before creating Vector columns.
+    if engine.dialect.name == "postgresql":
+        try:
+            with engine.begin() as conn:
+                has_ext_schema = conn.execute(
+                    text("SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = 'extensions')")
+                ).scalar()
+                if has_ext_schema:
+                    conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions"))
+                else:
+                    conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        except Exception as exc:
+            print(
+                f"[DB] Warning: could not ensure pgvector extension ({exc}). "
+                "If startup fails with 'type \"vector\" does not exist', run "
+                "'CREATE EXTENSION IF NOT EXISTS vector;' in your database SQL editor."
+            )
 
-        if engine.dialect.name == "postgresql":
-            try:
-                vector_store.ensure_pgvector_hnsw_index(engine)
-            except Exception as exc:
-                print(f"[DB] Warning: could not create HNSW index on document_chunks: {exc}")
-            try:
-                with engine.begin() as conn:
-                    for table_name in Base.metadata.tables.keys():
-                        conn.execute(
-                            text(f'ALTER TABLE public."{table_name}" ENABLE ROW LEVEL SECURITY')
-                        )
-            except Exception as exc:
-                print(f"[DB] Note: could not enable RLS on public tables: {exc}")
+    Base.metadata.create_all(bind=engine)
+    migrations.run_migrations(engine)
+
+    with SessionLocal() as db:
+        iam_core.seed_default_rbac(db)
 
     if engine.dialect.name == "postgresql":
+        try:
+            with engine.begin() as conn:
+                for table_name in Base.metadata.tables.keys():
+                    conn.execute(
+                        text(f'ALTER TABLE public."{table_name}" ENABLE ROW LEVEL SECURITY')
+                    )
+        except Exception as exc:
+            print(f"[DB] Note: could not enable RLS on public tables: {exc}")
+
         try:
             validate_postgres_pgvector(engine)
         except Exception as exc:
             print(f"[DB] Error validating Postgres/pgvector setup: {exc}")
             raise
 
-    # Start persistent task queue workers
-    await start_queue_workers()
+    # Start embedded task queue workers unless disabled for dedicated worker process mode
+    run_embedded_workers = os.getenv("RUN_EMBEDDED_WORKERS", "true").strip().lower() in {"1", "true", "yes"}
+    if run_embedded_workers:
+        await start_queue_workers()
 
     # Warm up FAISS vector index for SQLite deployments (Postgres uses pgvector directly)
     if engine.dialect.name != "postgresql":
-        from database import SessionLocal
         db = SessionLocal()
         try:
             vector_store.warm_faiss_index(db)
@@ -132,7 +100,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await stop_queue_workers()
+        ws_manager.set_event_loop(None)
+        if run_embedded_workers:
+            await stop_queue_workers()
         from workflow_engine import close_http_clients
         await close_http_clients()
 
@@ -253,7 +223,7 @@ app.include_router(notifications.router, prefix="/api/v1")
 app.include_router(ws.router, prefix="/api/v1")
 app.include_router(observability.router, prefix="/api/v1")
 app.include_router(tasks.router, prefix="/api/v1")
-app.include_router(iam.router, prefix="/api/v1")
+app.include_router(iam_routes.router, prefix="/api/v1")
 
 # Mount static files for frontend (Must be mounted after API routes).
 # Prefer the Vite build output; fall back to the source tree only in local dev.

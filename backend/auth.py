@@ -25,7 +25,7 @@ if os.getenv("ENV", "development").lower() != "development" and (
         "JWT_SECRET must be set to a strong secret (>=32 chars) outside development."
     )
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
 REFRESH_TOKEN_EXPIRE_DAYS = 14
 PASSWORD_RESET_EXPIRE_HOURS = 2
 EMAIL_VERIFICATION_EXPIRE_HOURS = 24
@@ -76,6 +76,7 @@ class CachedUser:
     organization_id: int
     email_verified: bool = False
     mfa_enabled: bool = False
+    token_version: int = 0
 
     @classmethod
     def from_orm_user(cls, user: models.User) -> "CachedUser":
@@ -86,6 +87,7 @@ class CachedUser:
             organization_id=user.organization_id,
             email_verified=bool(user.email_verified),
             mfa_enabled=bool(user.mfa_enabled),
+            token_version=int(getattr(user, "token_version", 0) or 0),
         )
 
 
@@ -142,7 +144,11 @@ def get_password_hash(password: str) -> str:
     hashed = bcrypt.hashpw(password.encode('utf-8'), salt)
     return hashed.decode('utf-8')
 
-def create_access_token(data: dict, expires_delta: Optional[datetime.timedelta] = None):
+def create_access_token(
+    data: dict,
+    expires_delta: Optional[datetime.timedelta] = None,
+    token_version: Optional[int] = None,
+):
     to_encode = data.copy()
     if expires_delta:
         expire = datetime.datetime.utcnow() + expires_delta
@@ -150,6 +156,8 @@ def create_access_token(data: dict, expires_delta: Optional[datetime.timedelta] 
         expire = datetime.datetime.utcnow() + datetime.timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire, "type": "access"})
     to_encode.update({"sub": data.get("sub")})
+    if token_version is not None:
+        to_encode["tv"] = int(token_version)
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
@@ -219,6 +227,16 @@ def revoke_refresh_tokens_for_user(db: Session, user_id: int):
     db.commit()
 
 
+def bump_user_token_version(db: Session, user_id: int) -> None:
+    """Increment token_version so all previously issued access tokens are rejected immediately."""
+    user = db.query(models.User).filter(models.User.id == user_id).first()
+    if not user:
+        return
+    user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+    db.commit()
+    UserCache.invalidate(user.email)
+
+
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> models.User:
     """Get current user with caching for faster authentication."""
     credentials_exception = HTTPException(
@@ -239,6 +257,9 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     # Try cache first, then database
     user = UserCache.get_user(email, db)
     if user is None:
+        raise credentials_exception
+    token_ver = payload.get("tv")
+    if token_ver is not None and int(token_ver) != int(getattr(user, "token_version", 0) or 0):
         raise credentials_exception
     return user
 

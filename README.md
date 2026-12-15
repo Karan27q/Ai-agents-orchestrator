@@ -51,13 +51,26 @@ ai-orchestrator/
 │
 ├── backend/
 │   ├── main.py
+│   ├── worker.py
 │   ├── models.py
 │   ├── database.py
+│   ├── migrations.py
 │   ├── auth.py
+│   ├── iam.py
+│   ├── mailer.py
+│   ├── storage.py
 │   ├── agents.py
+│   ├── embeddings.py
+│   ├── hf_client.py
 │   ├── gemini_client.py
+│   ├── llm_fallback.py
+│   ├── llm_cache.py
+│   ├── url_safety.py
 │   ├── vector_store.py
+│   ├── task_queue.py
 │   ├── workflow_engine.py
+│   ├── ws_manager.py
+│   ├── rate_limiter.py
 │   ├── requirements.txt
 │   ├── requirements/
 │   │   ├── base.in / base.txt
@@ -69,7 +82,12 @@ ai-orchestrator/
 │       ├── agents.py
 │       ├── workflows.py
 │       ├── search.py
-│       └── files.py
+│       ├── files.py
+│       ├── iam.py
+│       ├── notifications.py
+│       ├── observability.py
+│       ├── tasks.py
+│       └── ws.py
 │
 ├── frontend/
 │   ├── index.html
@@ -85,7 +103,8 @@ ai-orchestrator/
 │       ├── workflows.jsx
 │       ├── research.jsx
 │       ├── files.jsx
-│       └── search.jsx
+│       ├── search.jsx
+│       └── team.jsx
 │
 ├── Dockerfile
 ├── .dockerignore
@@ -129,21 +148,22 @@ https://aistudio.google.com/
 
 Generate a new API key and paste it into the `.env` file.
 
-### Gemini models
+### Embeddings & Chat Models
 
-The defaults target the current model generation:
+- **Embeddings (`EMBED_PROVIDER=hf` or `gemini`)**: Defaults to Hugging Face Inference Providers (`BAAI/bge-base-en-v1.5`, 768 dimensions) when `HF_TOKEN` is set, or Gemini embeddings (`gemini-embedding-2`, 768 dimensions).
+- **Chat (`GEMINI_API_KEY` + optional `BACKUP_LLM_API_KEY`)**: Uses Gemini (`gemini-4-hydrogen`) with automatic cross-provider fallback.
 
 ```env
-GEMINI_MODEL=gemini-4-hydrogen        # default general-purpose model
-GEMINI_EMBED_MODEL=gemini-embedding-2 # multimodal embedding model
-GEMINI_EMBED_DIM=768                  # must match the DB vector dimension
-GEMINI_MODELS=gemini-4-hydrogen,gemini-3.5-flash-lite  # fallback chain
+EMBED_PROVIDER=hf
+HF_TOKEN=your_hf_token_here
+HF_EMBED_MODEL=BAAI/bge-base-en-v1.5
+
+GEMINI_MODEL=gemini-4-hydrogen
+GEMINI_MODELS=gemini-4-hydrogen,gemini-3.5-flash-lite
 ```
 
-Use `python diagnose_gemini.py` to check which models your key can access.
-If you switch `GEMINI_EMBED_MODEL` (or its dimension), re-index uploaded
-documents: embedding spaces differ between models, so old vectors cannot be
-compared with new ones.
+Use `python diagnose_gemini.py` to check which Gemini models your key can access.
+If you switch embedding models or dimensions, re-index uploaded documents: embedding spaces differ between models.
 
 ---
 
@@ -255,6 +275,12 @@ uv pip compile requirements/base.in --universal --generate-hashes \
 
 ```bash
 python main.py
+```
+
+For production deployments where background embedding and workflow execution should run outside the web process, set `RUN_EMBEDDED_WORKERS=false` on the API server and run the standalone worker process:
+
+```bash
+python worker.py
 ```
 
 Backend runs at:
@@ -417,6 +443,8 @@ The system will:
 3. Store vectors
 4. Enable semantic retrieval
 
+Supported file formats: `.txt`, `.md`, `.json`, `.csv`, `.log`, `.yaml`, `.yml`, `.xml`, and `.pdf` (via `pypdf`). Set `STORAGE_BACKEND=supabase` to persist uploads in Supabase Storage instead of local disk.
+
 Supported use cases:
 
 - Knowledge bases
@@ -454,15 +482,10 @@ Supports:
 
 Planned features:
 
-- Role-Based Access Control (RBAC)
-- WebSockets
-- Redis Caching
-- Celery Workers
+- Distributed Redis Pub/Sub for multi-worker WebSockets
 - Agent Marketplace
 - Kubernetes Deployment
-- LangGraph Integration
 - OpenTelemetry Observability
-- Multi-Tenant Architecture
 
 ---
 

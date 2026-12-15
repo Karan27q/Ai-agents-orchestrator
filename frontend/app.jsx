@@ -9,6 +9,7 @@ import { WorkflowsView } from './components/workflows.jsx';
 import { ResearchView } from './components/research.jsx';
 import { FilesView } from './components/files.jsx';
 import { SearchView } from './components/search.jsx';
+import { TeamView } from './components/team.jsx';
 
 // Remove the old Babel-in-a-service-worker registration left behind by
 // earlier versions, so returning visitors do not keep transpiling JSX.
@@ -19,18 +20,42 @@ if ('serviceWorker' in navigator) {
     .catch(() => {});
 }
 
+const VALID_VIEWS = new Set(['dashboard', 'workflows', 'research', 'files', 'search', 'team']);
+
+function readViewFromHash() {
+  const raw = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].trim().toLowerCase();
+  return VALID_VIEWS.has(raw) ? raw : 'dashboard';
+}
+
 let refreshInFlight = null;
 
 function App() {
   const [token, setToken] = useState(localStorage.getItem('token') || '');
   const [user, setUser] = useState(null);
-  const [currentView, setCurrentView] = useState('dashboard');
+  const [currentView, setCurrentViewState] = useState(readViewFromHash);
   const [notifications, setNotifications] = useState([]);
   const [syncStatus, setSyncStatus] = useState('offline');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRunId, setSelectedRunId] = useState(null);
   const [loading, setLoading] = useState(!!token);
   const isAuthenticated = Boolean(token);
+
+  const setCurrentView = (view) => {
+    const next = VALID_VIEWS.has(view) ? view : 'dashboard';
+    setCurrentViewState(next);
+    const targetHash = `#/${next}`;
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+  };
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setCurrentViewState(readViewFromHash());
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   const handleAuthSuccess = (accessToken, refreshToken) => {
     localStorage.setItem('token', accessToken);
@@ -284,6 +309,8 @@ function App() {
         return <FilesView apiFetch={apiFetch} user={user} />;
       case 'search':
         return <SearchView apiFetch={apiFetch} query={searchQuery} />;
+      case 'team':
+        return <TeamView apiFetch={apiFetch} user={user} />;
       default:
         return <HomeView apiFetch={apiFetch} user={user} setCurrentView={setCurrentView} onViewRun={handleViewRun} />;
     }

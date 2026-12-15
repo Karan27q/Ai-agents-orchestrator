@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query, status
 from sqlalchemy.orm import Session
 from database import SessionLocal
@@ -7,6 +8,15 @@ import auth
 from ws_manager import manager
 
 router = APIRouter(tags=["websockets"])
+
+WS_AUTH_TIMEOUT_SECONDS = float(os.getenv("WS_AUTH_TIMEOUT_SECONDS", "10.0"))
+
+
+def _allow_ws_query_token() -> bool:
+    explicit = os.getenv("ALLOW_WS_QUERY_TOKEN", "").strip().lower()
+    if explicit:
+        return explicit in {"1", "true", "yes"}
+    return os.getenv("ENV", "development").strip().lower() == "development"
 
 
 def _authenticate_ws_token(token: str) -> int:
@@ -23,6 +33,9 @@ async def websocket_notifications(websocket: WebSocket, token: str = Query(None)
     user_id = None
 
     if token:
+        if not _allow_ws_query_token():
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
         try:
             user_id = await asyncio.to_thread(_authenticate_ws_token, token)
         except Exception:
@@ -30,10 +43,13 @@ async def websocket_notifications(websocket: WebSocket, token: str = Query(None)
             return
         await manager.connect(websocket, user_id)
     else:
-        # Allow authenticating via the first WebSocket message so JWTs stay out of URLs/logs.
+        # Authenticate via the first WebSocket message so JWTs stay out of URLs/logs.
         await websocket.accept()
         try:
-            first_msg = await websocket.receive_text()
+            first_msg = await asyncio.wait_for(
+                websocket.receive_text(),
+                timeout=WS_AUTH_TIMEOUT_SECONDS,
+            )
             payload = json.loads(first_msg)
             msg_token = payload.get("token") if isinstance(payload, dict) else None
             if not msg_token:

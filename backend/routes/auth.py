@@ -1,5 +1,5 @@
 import os
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from typing import Optional
@@ -7,6 +7,7 @@ from typing import Optional
 from database import get_db
 import models
 import auth
+import mailer
 from rate_limiter import limiter
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -35,10 +36,10 @@ class UserResponse(BaseModel):
     organization_id: int
 
 class RefreshRequest(BaseModel):
-    refresh_token: str
+    refresh_token: Optional[str] = None
 
 class LogoutRequest(BaseModel):
-    refresh_token: str
+    refresh_token: Optional[str] = None
 
 class PasswordForgotRequest(BaseModel):
     email: EmailStr
@@ -87,14 +88,26 @@ def register(user_in: UserRegister, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(user)
 
-    if os.getenv("ENV", "development").lower() == "development":
-        print(f"[DEV] Email verification token generated for user_id={user.id}: {verification_token.token}")
+    mailer.send_verification_email(user.email, verification_token.token, user_id=user.id)
 
     return user
 
+def _set_refresh_cookie(response: Response, refresh_token: str) -> None:
+    is_prod = os.getenv("ENV", "development").strip().lower() != "development"
+    response.set_cookie(
+        key="refresh_token",
+        value=refresh_token,
+        httponly=True,
+        secure=is_prod,
+        samesite="lax",
+        max_age=auth.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        path="/api/v1/auth",
+    )
+
+
 @router.post("/login", response_model=TokenResponse)
 @limiter.limit("10/minute")
-def login(request: Request, user_in: UserLogin, db: Session = Depends(get_db)):
+def login(request: Request, response: Response, user_in: UserLogin, db: Session = Depends(get_db)):
     user = db.query(models.User).filter(models.User.email == user_in.email).first()
     if not user or not auth.verify_password(user_in.password, user.password_hash):
         raise HTTPException(
@@ -108,8 +121,12 @@ def login(request: Request, user_in: UserLogin, db: Session = Depends(get_db)):
             detail="Email address must be verified before signing in."
         )
 
-    access_token = auth.create_access_token(data={"sub": user.email})
+    access_token = auth.create_access_token(
+        data={"sub": user.email},
+        token_version=getattr(user, "token_version", 0),
+    )
     refresh_token_obj = auth.create_refresh_token(db, user.id)
+    _set_refresh_cookie(response, refresh_token_obj.token)
 
     return {
         "access_token": access_token,
@@ -121,8 +138,14 @@ def login(request: Request, user_in: UserLogin, db: Session = Depends(get_db)):
 
 @router.post("/refresh", response_model=TokenResponse)
 @limiter.limit("30/minute")
-def refresh_token(request: Request, req: RefreshRequest, db: Session = Depends(get_db)):
-    token_obj = auth.verify_user_token(db, req.refresh_token, "refresh")
+def refresh_token(request: Request, response: Response, req: Optional[RefreshRequest] = None, db: Session = Depends(get_db)):
+    raw_refresh = (req.refresh_token if req else None) or request.cookies.get("refresh_token")
+    if not raw_refresh:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token."
+        )
+    token_obj = auth.verify_user_token(db, raw_refresh, "refresh")
     if not token_obj:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -136,7 +159,11 @@ def refresh_token(request: Request, req: RefreshRequest, db: Session = Depends(g
     # Revoke old refresh token and issue a new one
     auth.revoke_user_token(db, token_obj)
     new_refresh_token = auth.create_refresh_token(db, user.id)
-    access_token = auth.create_access_token(data={"sub": user.email})
+    access_token = auth.create_access_token(
+        data={"sub": user.email},
+        token_version=getattr(user, "token_version", 0),
+    )
+    _set_refresh_cookie(response, new_refresh_token.token)
 
     return {
         "access_token": access_token,
@@ -147,10 +174,26 @@ def refresh_token(request: Request, req: RefreshRequest, db: Session = Depends(g
     }
 
 @router.post("/logout")
-def logout(req: LogoutRequest, db: Session = Depends(get_db)):
-    token_obj = auth.verify_user_token(db, req.refresh_token, "refresh")
-    if token_obj:
-        auth.revoke_user_token(db, token_obj)
+def logout(request: Request, response: Response, req: Optional[LogoutRequest] = None, db: Session = Depends(get_db)):
+    raw_refresh = (req.refresh_token if req else None) or request.cookies.get("refresh_token")
+    revoked_user_id: Optional[int] = None
+    if raw_refresh:
+        token_obj = auth.verify_user_token(db, raw_refresh, "refresh")
+        if token_obj:
+            revoked_user_id = token_obj.user_id
+            auth.revoke_user_token(db, token_obj)
+    if revoked_user_id is None:
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            bearer_token = auth_header[7:].strip()
+            try:
+                user_snap = auth.get_current_user(token=bearer_token, db=db)
+                revoked_user_id = user_snap.id
+            except HTTPException:
+                pass
+    if revoked_user_id is not None:
+        auth.bump_user_token_version(db, revoked_user_id)
+    response.delete_cookie("refresh_token", path="/api/v1/auth")
     return {"message": "Logged out successfully."}
 
 @router.post("/forgot-password")
@@ -162,10 +205,8 @@ def forgot_password(request: Request, req: PasswordForgotRequest, db: Session = 
         return generic_msg
 
     reset_token = auth.create_password_reset_token(db, user.id)
-    # TODO: wire an email provider (SMTP/Resend/SES) to deliver reset_token.
     # Never return the secret token in the HTTP response.
-    if os.getenv("ENV", "development").lower() == "development":
-        print(f"[DEV] Password reset token generated for user_id={user.id}: {reset_token.token}")
+    mailer.send_password_reset_email(user.email, reset_token.token, user_id=user.id)
     return generic_msg
 
 @router.post("/reset-password")
@@ -181,7 +222,7 @@ def reset_password(req: PasswordResetRequest, db: Session = Depends(get_db)):
     user.password_hash = auth.get_password_hash(req.new_password)
     auth.revoke_user_token(db, token_obj)
     auth.revoke_refresh_tokens_for_user(db, user.id)
-    auth.UserCache.invalidate(user.email)
+    auth.bump_user_token_version(db, user.id)
     db.commit()
 
     return {"message": "Password successfully reset."}

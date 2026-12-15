@@ -77,7 +77,7 @@ async def create_notification(db: Session, user_id: int, message: str) -> models
 
 
 def create_notification_sync(db: Session, user_id: int, message: str) -> models.Notification:
-    """Persist a notification from synchronous worker threads."""
+    """Persist a notification from synchronous worker threads and push over WebSocket."""
     notif = models.Notification(
         user_id=user_id,
         message=message,
@@ -86,4 +86,16 @@ def create_notification_sync(db: Session, user_id: int, message: str) -> models.
     db.add(notif)
     db.commit()
     db.refresh(notif)
+
+    payload = {
+        "type": "notification",
+        "notification": {
+            "id": notif.id,
+            "user_id": notif.user_id,
+            "message": notif.message,
+            "is_read": notif.is_read,
+            "created_at": notif.created_at.isoformat(),
+        },
+    }
+    ws_manager.send_personal_message_from_thread(payload, user_id)
     return notif

@@ -10,6 +10,7 @@ from database import get_db
 import models
 import auth
 import iam
+import storage
 import vector_store
 import task_queue
 
@@ -84,12 +85,13 @@ def process_file_in_background(db_session_factory, document_id: int, file_path: 
         doc.error_message = None
         db.commit()
 
-        # 1. Text extraction (reuse stored text on retry if disk file is gone)
-        if not os.path.exists(file_path) and doc.content and doc.content.strip():
+        # 1. Text extraction (reuse stored text on retry if remote/disk file is gone)
+        if not storage.exists(file_path) and doc.content and doc.content.strip():
             text = doc.content
         else:
             try:
-                text = extract_text_from_file(file_path)
+                with storage.open_local_copy(file_path) as local_path:
+                    text = extract_text_from_file(local_path)
             except (ValueError, RuntimeError, OSError) as exc:
                 raise task_queue.NonRetryableTaskError(str(exc)) from exc
             doc.content = text
@@ -167,26 +169,28 @@ async def upload_file(
 ):
     raw_name = os.path.basename(file.filename or "upload.bin")
     safe_filename = "".join([c if c.isalnum() or c in [".", "-", "_"] else "_" for c in raw_name]) or "upload.bin"
-    file_path = os.path.join(UPLOAD_DIR, f"{datetime.datetime.utcnow().timestamp()}_{safe_filename}")
+    object_key = f"{datetime.datetime.utcnow().timestamp()}_{safe_filename}"
 
+    chunks_buf = bytearray()
     total_bytes = 0
-    try:
-        with open(file_path, "wb") as buffer:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > MAX_UPLOAD_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES} bytes.",
-                    )
-                buffer.write(chunk)
-    except Exception:
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        raise
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES} bytes.",
+            )
+        chunks_buf.extend(chunk)
+
+    file_path = storage.save_file(
+        object_key,
+        bytes(chunks_buf),
+        content_type=file.content_type or "application/octet-stream",
+        local_dir=UPLOAD_DIR,
+    )
 
     # Save Document record scoped to the user's organization
     doc = models.Document(
@@ -214,11 +218,10 @@ async def upload_file(
     except Exception:
         db.delete(doc)
         db.commit()
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except OSError:
-                pass
+        try:
+            storage.delete_file(file_path)
+        except OSError:
+            pass
         raise
 
     return doc
@@ -264,10 +267,10 @@ async def retry_document(
         raise HTTPException(status_code=404, detail="Document not found.")
     iam.ensure_org_access(current_user, doc.organization_id)
 
-    if not os.path.exists(doc.file_path) and not (doc.content and doc.content.strip()):
+    if not storage.exists(doc.file_path) and not (doc.content and doc.content.strip()):
         raise HTTPException(
             status_code=400,
-            detail="Original uploaded file is no longer on disk; please re-upload the document.",
+            detail="Original uploaded file is no longer available; please re-upload the document.",
         )
 
     doc.embedding_status = "pending"
@@ -303,10 +306,10 @@ def delete_document(
     db.delete(doc)
     db.commit()
 
-    if file_path and os.path.exists(file_path):
+    if file_path:
         try:
-            os.remove(file_path)
-        except OSError as exc:
+            storage.delete_file(file_path)
+        except Exception as exc:
             print(f"Warning: could not remove file {file_path}: {exc}")
 
     vector_store.rebuild_org_faiss_index(db, org_id)

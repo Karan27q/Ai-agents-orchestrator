@@ -4,7 +4,7 @@ IAM Routes - Role and Permission Management
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from typing import List, Optional
 from datetime import datetime, timedelta
 
@@ -12,6 +12,7 @@ from database import get_db
 import models
 import auth
 import iam
+import mailer
 from rate_limiter import limiter
 
 router = APIRouter(prefix="/iam", tags=["iam"])
@@ -40,6 +41,22 @@ class RoleResponse(BaseModel):
 class RoleAssignRequest(BaseModel):
     user_id: int
     role: str  # one of auth.ALL_ROLES
+
+
+class OrgUserCreateRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(..., min_length=8, max_length=128)
+    role: str = auth.ROLE_VIEWER
+
+
+class OrgUserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    email: str
+    role: str
+    organization_id: int
+    email_verified: bool
+    created_at: datetime
 
 
 class ResourcePermissionRequest(BaseModel):
@@ -85,8 +102,75 @@ class AuditLogResponse(BaseModel):
 
 
 # ============================================================================
-# User Permission Management Endpoints
+# Organization User Onboarding & Permission Management Endpoints
 # ============================================================================
+
+@router.get("/users", response_model=List[OrgUserResponse])
+def list_org_users(
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.USER, iam.Action.READ)),
+    db: Session = Depends(get_db),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+):
+    """List users within the caller's organization (or all organizations for Super Admin)."""
+    query = db.query(models.User)
+    if current_user.role != auth.ROLE_SUPER_ADMIN:
+        query = query.filter(models.User.organization_id == current_user.organization_id)
+    return query.order_by(models.User.created_at.asc()).offset(skip).limit(limit).all()
+
+
+@router.post("/users", response_model=OrgUserResponse)
+@limiter.limit("20/minute")
+def create_org_user(
+    request: Request,
+    req: OrgUserCreateRequest,
+    current_user: models.User = Depends(iam.PermissionChecker(iam.ResourceType.USER, iam.Action.CREATE)),
+    db: Session = Depends(get_db),
+):
+    """Create and onboard a new user into the caller's organization."""
+    if req.role not in auth.ALL_ROLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid role. Must be one of: {', '.join(auth.ALL_ROLES)}",
+        )
+    if req.role == auth.ROLE_SUPER_ADMIN and current_user.role != auth.ROLE_SUPER_ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a Super Admin can create a Super Admin user",
+        )
+
+    existing = db.query(models.User).filter(models.User.email == req.email).first()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A user with this email is already registered.",
+        )
+
+    new_user = models.User(
+        email=req.email,
+        password_hash=auth.get_password_hash(req.password),
+        role=req.role,
+        organization_id=current_user.organization_id,
+        email_verified=False,
+    )
+    db.add(new_user)
+    db.flush()
+    verification_token = auth.create_email_verification_token(db, new_user.id, commit=False)
+    db.commit()
+    db.refresh(new_user)
+
+    mailer.send_verification_email(new_user.email, verification_token.token, user_id=new_user.id)
+    iam.log_audit_sync(
+        db,
+        current_user,
+        "user:create",
+        "user",
+        new_user.id,
+        details={"email": new_user.email, "role": new_user.role},
+        request=request,
+    )
+    return new_user
+
 
 @router.get("/users/{user_id}/permissions", response_model=UserPermissionResponse)
 def get_user_permissions(
@@ -461,8 +545,17 @@ async def list_roles(
     db: Session = Depends(get_db),
 ):
     """
-    List all available roles and their permissions.
+    List all available roles and their permissions (from DB when seeded, else defaults).
     """
+    db_roles = db.query(models.Role).order_by(models.Role.id.asc()).all()
+    if db_roles:
+        return [
+            {
+                "name": r.name,
+                "permissions": [f"{p.resource}:{p.action}" for p in r.permissions],
+            }
+            for r in db_roles
+        ]
     roles_info = []
     for role_name, permissions in iam.DEFAULT_ROLE_PERMISSIONS.items():
         roles_info.append({
@@ -480,6 +573,9 @@ async def list_all_permissions(
     """
     List all available resource:action permission combinations.
     """
+    db_perms = db.query(models.Permission).order_by(models.Permission.resource, models.Permission.action).all()
+    if db_perms:
+        return [{"resource": p.resource, "action": p.action} for p in db_perms]
     all_permissions = set()
     for role_perms in iam.DEFAULT_ROLE_PERMISSIONS.values():
         for resource, action in role_perms:

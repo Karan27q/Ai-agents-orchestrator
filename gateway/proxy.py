@@ -32,7 +32,7 @@ async def lifespan(app: FastAPI):
     _http_client = httpx.AsyncClient(
         limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
         timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
-        follow_redirects=True,
+        follow_redirects=False,
     )
     try:
         yield
@@ -51,7 +51,7 @@ async def _get_client() -> httpx.AsyncClient:
         _http_client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
             timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
-            follow_redirects=True,
+            follow_redirects=False,
         )
     return _http_client
 
@@ -137,8 +137,19 @@ async def proxy_websocket(path: str, websocket: WebSocket):
     query = websocket.url.query
     upstream_url = (f"{ws_base}/{clean_path}" if clean_path else ws_base) + (f"?{query}" if query else "")
 
+    forwarded_ws_headers = {}
+    for hdr in ("authorization", "cookie", "origin"):
+        if hdr in websocket.headers:
+            forwarded_ws_headers[hdr] = websocket.headers[hdr]
+    proto_hdr = websocket.headers.get("sec-websocket-protocol")
+    subprotocols = [p.strip() for p in proto_hdr.split(",") if p.strip()] if proto_hdr else None
+
     try:
-        async with websockets.connect(upstream_url) as upstream_ws:
+        async with websockets.connect(
+            upstream_url,
+            extra_headers=forwarded_ws_headers or None,
+            subprotocols=subprotocols,
+        ) as upstream_ws:
             await websocket.accept()
 
             async def client_to_upstream():

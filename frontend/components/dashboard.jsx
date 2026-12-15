@@ -2,15 +2,17 @@ import React, { useState, useEffect, useRef } from 'react';
 import { parseUtcDate } from '../config.js';
 import { 
   LayoutDashboard, GitBranch, Search, FileText, Bell, LogOut, 
-  Settings, User, Check, Shield, Database, BrainCircuit
+  Settings, User, Check, Shield, Database, BrainCircuit, Users
 } from 'lucide-react';
 
 export function Sidebar({ currentView, setCurrentView, handleLogout, user }) {
+  const isAdmin = ['Super Admin', 'Org Admin'].includes(user?.role);
   const menuItems = [
     { id: 'dashboard', name: 'Dashboard', icon: LayoutDashboard },
     { id: 'workflows', name: 'Workflows', icon: GitBranch },
     { id: 'research', name: 'Multi-Agent Research', icon: BrainCircuit },
     { id: 'files', name: 'File Indexer', icon: FileText },
+    ...(isAdmin ? [{ id: 'team', name: 'Team & IAM', icon: Users }] : []),
   ];
 
   return (

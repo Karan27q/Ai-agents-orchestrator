@@ -187,8 +187,8 @@ class WorkflowExecutionEngine:
                 self.db.commit()
                 return
 
-            # Execute DAG while propagating branch activation so diamond/merge
-            # nodes still execute when at least one incoming branch is active.
+            # Execute DAG in topological waves so independent branches run concurrently
+            # while diamond/merge nodes still wait for all incoming dependencies.
             remaining_deps = dict(in_degree)
             activated: Dict[str, bool] = {
                 nid: (deg == 0) for nid, deg in in_degree.items()
@@ -196,26 +196,37 @@ class WorkflowExecutionEngine:
             queue = [nid for nid, deg in in_degree.items() if deg == 0]
             executed_count = 0
 
-            while queue:
-                current_id = queue.pop(0)
-                node = node_map[current_id]
+            async def _run_active_node(nid: str):
+                node = node_map[nid]
+                self.log(f"Running node: '{node.get('data', {}).get('label', nid)}' (type: {node.get('type')})")
+                output = await self.run_node(node)
+                return nid, node, output
 
-                if not activated.get(current_id, False):
-                    self.log(f"Skipping unreachable branch node '{current_id}'.")
-                    for edge in adj_list[current_id]:
-                        neighbor = edge["target"]
-                        remaining_deps[neighbor] -= 1
-                        if remaining_deps[neighbor] == 0:
-                            queue.append(neighbor)
+            while queue:
+                wave_ids = list(queue)
+                queue.clear()
+
+                active_ids: List[str] = []
+                for current_id in wave_ids:
+                    if not activated.get(current_id, False):
+                        self.log(f"Skipping unreachable branch node '{current_id}'.")
+                        for edge in adj_list[current_id]:
+                            neighbor = edge["target"]
+                            remaining_deps[neighbor] -= 1
+                            if remaining_deps[neighbor] == 0:
+                                queue.append(neighbor)
+                    else:
+                        active_ids.append(current_id)
+
+                if not active_ids:
                     continue
 
-                executed_count += 1
-                self.log(f"Running node: '{node.get('data', {}).get('label', current_id)}' (type: {node.get('type')})")
-
+                executed_count += len(active_ids)
                 try:
-                    output = await self.run_node(node)
-                    self.node_outputs[current_id] = output
-                    self.log(f"Node '{current_id}' completed. Output: {str(output)[:150]}...")
+                    if len(active_ids) == 1:
+                        wave_results = [await _run_active_node(active_ids[0])]
+                    else:
+                        wave_results = await asyncio.gather(*[_run_active_node(nid) for nid in active_ids])
                 except Exception as e:
                     if isinstance(e, (ValueError, url_safety.UnsafeURLError)) or getattr(e, "is_retryable", True) is False:
                         self.permanent_failure = True
@@ -223,7 +234,7 @@ class WorkflowExecutionEngine:
                         self.db.rollback()
                     except Exception:
                         pass
-                    self.log(f"ERROR executing node '{current_id}': {str(e)}")
+                    self.log(f"ERROR executing workflow wave {active_ids}: {str(e)}")
                     run = self.db.query(models.WorkflowRun).filter(
                         models.WorkflowRun.id == self.run_id
                     ).first()
@@ -235,24 +246,28 @@ class WorkflowExecutionEngine:
                     await self._notify_owner(workflow, run)
                     return
 
-                active_branch: Optional[str] = None
-                if node.get("type") == "conditional":
-                    active_branch = output.get("branch", "true")
-                    self.log(f"Conditional path evaluated to: '{active_branch}' branch.")
+                for current_id, node, output in wave_results:
+                    self.node_outputs[current_id] = output
+                    self.log(f"Node '{current_id}' completed. Output: {str(output)[:150]}...")
 
-                for edge in adj_list[current_id]:
-                    neighbor = edge["target"]
-                    edge_activates = True
-                    if active_branch is not None:
-                        source_handle = edge.get("sourceHandle") or "true"
-                        edge_activates = source_handle == active_branch
+                    active_branch: Optional[str] = None
+                    if node.get("type") == "conditional":
+                        active_branch = output.get("branch", "true")
+                        self.log(f"Conditional path evaluated to: '{active_branch}' branch.")
 
-                    if edge_activates:
-                        activated[neighbor] = True
+                    for edge in adj_list[current_id]:
+                        neighbor = edge["target"]
+                        edge_activates = True
+                        if active_branch is not None:
+                            source_handle = edge.get("sourceHandle") or "true"
+                            edge_activates = source_handle == active_branch
 
-                    remaining_deps[neighbor] -= 1
-                    if remaining_deps[neighbor] == 0:
-                        queue.append(neighbor)
+                        if edge_activates:
+                            activated[neighbor] = True
+
+                        remaining_deps[neighbor] -= 1
+                        if remaining_deps[neighbor] == 0:
+                            queue.append(neighbor)
 
             self.log(f"Workflow execution completed. Executed {executed_count} nodes.")
             run.status = "completed"
@@ -316,7 +331,7 @@ class WorkflowExecutionEngine:
             self.log(f"HTTP {method} {url}")
 
             # Validate target URL against SSRF rules before connecting
-            url_safety.validate_outbound_url(url)
+            await url_safety.async_validate_outbound_url(url)
 
             # Use pooled client instead of creating new one
             client = await get_http_client()
@@ -446,6 +461,7 @@ class WorkflowExecutionEngine:
                         system_instruction=system_instruction,
                         gemini_api_key=gemini_key,
                         log_fn=self.log,
+                        organization_id=self.organization_id,
                     ),
                 )
                 return {"text": text, "provider": provider_used, "sources": sources}
@@ -494,7 +510,7 @@ class WorkflowExecutionEngine:
                 self.log("Slack Webhook URL is empty. Skipping.")
                 return {"status": "skipped", "reason": "empty webhook url"}
 
-            url_safety.validate_outbound_url(webhook_url)
+            await url_safety.async_validate_outbound_url(webhook_url)
             self.log(f"Posting to Slack: {message_text[:100]}...")
             client = await get_http_client()
             try:

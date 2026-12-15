@@ -227,6 +227,7 @@ def generate_with_fallback(
     preferred_model: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
     log_fn: Optional[Callable[[str], None]] = None,
+    organization_id: Optional[int] = None,
 ) -> Tuple[str, str, error_handler.ErrorCategory | None]:
     """
     Execute blocking text generation across Gemini fallbacks and optional backup provider.
@@ -251,7 +252,7 @@ def generate_with_fallback(
         if provider == "gemini" and skip_gemini:
             continue
 
-        cached = llm_cache.get(cache_key, system_instruction, prompt)
+        cached = llm_cache.get(cache_key, system_instruction, prompt, organization_id=organization_id)
         if cached is not None:
             _log(f"[CACHE HIT] Using cached response for {provider}:{model_name}")
             return cached, f"{provider}:{model_name}", None
@@ -274,7 +275,7 @@ def generate_with_fallback(
                     system_instruction=system_instruction,
                 )
 
-            llm_cache.set(cache_key, system_instruction, prompt, text)
+            llm_cache.set(cache_key, system_instruction, prompt, text, organization_id=organization_id)
             _log(f"[SUCCESS] LLM response from {provider}:{model_name} ({len(text)} chars)")
             return text, f"{provider}:{model_name}", None
 
@@ -304,6 +305,7 @@ def stream_with_fallback(
     preferred_model: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
     log_fn: Optional[Callable[[str], None]] = None,
+    organization_id: Optional[int] = None,
 ) -> Iterator[str]:
     """
     Stream text deltas across Gemini fallbacks and optional backup provider.
@@ -327,7 +329,7 @@ def stream_with_fallback(
         if provider == "gemini" and skip_gemini:
             continue
 
-        cached = llm_cache.get(cache_key, system_instruction, prompt)
+        cached = llm_cache.get(cache_key, system_instruction, prompt, organization_id=organization_id)
         if cached is not None:
             _log(f"[CACHE HIT] Using cached stream for {provider}:{model_name}")
             for i in range(0, len(cached), 64):
@@ -358,7 +360,7 @@ def stream_with_fallback(
 
             full_text = "".join(emitted_parts)
             if full_text:
-                llm_cache.set(cache_key, system_instruction, prompt, full_text)
+                llm_cache.set(cache_key, system_instruction, prompt, full_text, organization_id=organization_id)
             return
 
         except Exception as exc:

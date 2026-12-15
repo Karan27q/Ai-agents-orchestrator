@@ -31,6 +31,7 @@ class User(Base):
     organization_id = Column(Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
     email_verified = Column(Boolean, default=False, index=True)
     mfa_enabled = Column(Boolean, default=False, index=True)
+    token_version = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 
     organization = relationship("Organization", back_populates="users")

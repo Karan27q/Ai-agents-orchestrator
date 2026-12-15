@@ -30,7 +30,12 @@ class ResearchAgentOrchestrator:
         self.model_name = model_name
         self.api_available = llm_fallback.any_provider_configured()
 
-    async def _call_llm(self, prompt: str, system_instruction: str = "") -> str:
+    async def _call_llm(
+        self,
+        prompt: str,
+        system_instruction: str = "",
+        organization_id: Optional[int] = None,
+    ) -> str:
         if not llm_fallback.any_provider_configured():
             await asyncio.sleep(0.3)
             if "Planner" in system_instruction:
@@ -57,12 +62,16 @@ class ResearchAgentOrchestrator:
                     prompt,
                     system_instruction=system_instruction,
                     preferred_model=self.model_name,
+                    organization_id=organization_id,
                 ),
             )
             return text
 
     async def _stream_llm(
-        self, prompt: str, system_instruction: str = ""
+        self,
+        prompt: str,
+        system_instruction: str = "",
+        organization_id: Optional[int] = None,
     ) -> AsyncGenerator[str, None]:
         if not llm_fallback.any_provider_configured():
             mock = "## Final Research Report\n\n(Mock streamed report content.)"
@@ -81,6 +90,7 @@ class ResearchAgentOrchestrator:
                     prompt,
                     system_instruction=system_instruction,
                     preferred_model=self.model_name,
+                    organization_id=organization_id,
                 ):
                     if stop_event.is_set():
                         break
@@ -164,7 +174,11 @@ class ResearchAgentOrchestrator:
             "Respond ONLY with a JSON object containing an 'outline' list of sections to research. "
             'Example: { "outline": ["Section 1", "Section 2"] }'
         )
-        planner_resp = await self._call_llm(f"Topic: {topic}", system_instruction=planner_instruction)
+        planner_resp = await self._call_llm(
+            f"Topic: {topic}",
+            system_instruction=planner_instruction,
+            organization_id=organization_id,
+        )
 
         try:
             cleaned_resp = planner_resp.strip()
@@ -205,6 +219,7 @@ class ResearchAgentOrchestrator:
             notes = await self._call_llm(
                 prompt,
                 system_instruction=research_instruction,
+                organization_id=organization_id,
             )
             return index, section, notes
 
@@ -247,6 +262,7 @@ class ResearchAgentOrchestrator:
         criticism = await self._call_llm(
             f"Topic: {topic}\n\nGathered Notes:\n{combined_notes}",
             system_instruction=critic_instruction,
+            organization_id=organization_id,
         )
         async for item in send_status("Critic Agent", f"Critique complete: {criticism[:150]}..."):
             yield item
@@ -269,7 +285,11 @@ class ResearchAgentOrchestrator:
             writer_prompt += f"\n\nRetrieved Organization Sources:\n{rag_context_text}"
 
         final_parts: List[str] = []
-        async for token in self._stream_llm(writer_prompt, system_instruction=writer_instruction):
+        async for token in self._stream_llm(
+            writer_prompt,
+            system_instruction=writer_instruction,
+            organization_id=organization_id,
+        ):
             final_parts.append(token)
             yield {"type": "token", "content": token}
 
